@@ -1,0 +1,180 @@
+name: Deploy one GKE cluster
+description: >
+  Get GKE credentials, apply manifests, set the container image, and wait
+  for the rollout. Refuses every ref except refs/heads/main, and only
+  accepts the hk-dev and hk-prod clusters in mazecare-cicd.
+
+inputs:
+  cluster_name:
+    description: mazecare-hk-dev or mazecare-hk-prod.
+    required: true
+  location:
+    description: Cluster location. Must be asia-east2.
+    required: true
+  project_id:
+    description: GCP project id. Must be mazecare-cicd.
+    required: true
+  namespace:
+    description: Kubernetes namespace. Empty applies to the current namespace and does not create one.
+    required: false
+    default: ""
+  manifest:
+    description: Manifest path relative to the calling repository root.
+    required: true
+  extra_manifest:
+    description: Optional second manifest, such as an HTTPRoute file.
+    required: false
+    default: ""
+  deployment_name:
+    description: Deployment metadata.name.
+    required: true
+  container_name:
+    description: Container name for kubectl set image. Defaults to deployment_name.
+    required: false
+    default: ""
+  image:
+    description: Fully qualified image, including tag. Must be on asia.gcr.io/mazecare-cicd.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Require main and validate the target before contacting GCP
+      shell: bash
+      env:
+        CLUSTER_NAME: ${{ inputs.cluster_name }}
+        LOCATION: ${{ inputs.location }}
+        PROJECT_ID: ${{ inputs.project_id }}
+        NAMESPACE: ${{ inputs.namespace }}
+        MANIFEST: ${{ inputs.manifest }}
+        EXTRA_MANIFEST: ${{ inputs.extra_manifest }}
+        DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
+        CONTAINER_NAME: ${{ inputs.container_name }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+
+        if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          echo "::error::Refusing to deploy from '${GITHUB_REF:-}'. GKE deploys run only when the calling workflow ref is refs/heads/main. bypass-prod cannot override this."
+          exit 1
+        fi
+
+        if [ "${PROJECT_ID}" != "mazecare-cicd" ] || [ "${LOCATION}" != "asia-east2" ]; then
+          echo "::error::Refusing project '${PROJECT_ID}' location '${LOCATION}'. Shared deploys target mazecare-cicd in asia-east2 only."
+          exit 1
+        fi
+
+        case "${CLUSTER_NAME}" in
+          mazecare-hk-dev|mazecare-hk-prod) ;;
+          *)
+            echo "::error::Refusing cluster '${CLUSTER_NAME}'. eu-prod is not part of the shared deploy."
+            exit 1
+            ;;
+        esac
+
+        k8s_name='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+        if [[ ! "${DEPLOYMENT_NAME}" =~ $k8s_name ]]; then
+          echo "::error::deployment_name '${DEPLOYMENT_NAME}' is not a Kubernetes name."
+          exit 1
+        fi
+
+        container="${CONTAINER_NAME}"
+        if [ -z "${container}" ]; then
+          container="${DEPLOYMENT_NAME}"
+        fi
+        if [[ ! "${container}" =~ $k8s_name ]]; then
+          echo "::error::container_name '${container}' is not a Kubernetes name."
+          exit 1
+        fi
+
+        if [[ ! "${IMAGE}" =~ ^asia\.gcr\.io/mazecare-cicd/[a-z0-9][a-z0-9._-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+          echo "::error::Refusing image outside asia.gcr.io/mazecare-cicd."
+          exit 1
+        fi
+
+        if [ -n "${NAMESPACE}" ] && [[ ! "${NAMESPACE}" =~ $k8s_name ]]; then
+          echo "::error::namespace '${NAMESPACE}' is not a Kubernetes name."
+          exit 1
+        fi
+
+        require_file() {
+          local path="$1"
+          local label="$2"
+          case "${path}" in
+            ""|/*|*..*)
+              echo "::error::${label} must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          if [ ! -f "${path}" ]; then
+            echo "::error::${label} not found: ${path}"
+            exit 1
+          fi
+        }
+
+        require_file "${MANIFEST}" "manifest"
+        if [ -n "${EXTRA_MANIFEST}" ]; then
+          require_file "${EXTRA_MANIFEST}" "extra_manifest"
+        fi
+
+    - name: Get GKE credentials
+      uses: google-github-actions/get-gke-credentials@v2
+      with:
+        cluster_name: ${{ inputs.cluster_name }}
+        location: ${{ inputs.location }}
+        project_id: ${{ inputs.project_id }}
+
+    - name: Apply manifests, set image, and wait for rollout
+      shell: bash
+      env:
+        CLUSTER_NAME: ${{ inputs.cluster_name }}
+        NAMESPACE: ${{ inputs.namespace }}
+        MANIFEST: ${{ inputs.manifest }}
+        EXTRA_MANIFEST: ${{ inputs.extra_manifest }}
+        DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
+        CONTAINER_NAME: ${{ inputs.container_name }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+
+        if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          echo "::error::Refusing to deploy from '${GITHUB_REF:-}'. GKE deploys run only when the calling workflow ref is refs/heads/main. bypass-prod cannot override this."
+          exit 1
+        fi
+
+        case "${CLUSTER_NAME}" in
+          mazecare-hk-dev|mazecare-hk-prod) ;;
+          *)
+            echo "::error::Refusing cluster '${CLUSTER_NAME}'. eu-prod is not part of the shared deploy."
+            exit 1
+            ;;
+        esac
+
+        if ! command -v kubectl >/dev/null 2>&1; then
+          echo "::error::kubectl is not installed on the runner."
+          exit 1
+        fi
+
+        container="${CONTAINER_NAME}"
+        if [ -z "${container}" ]; then
+          container="${DEPLOYMENT_NAME}"
+        fi
+
+        ns=()
+        if [ -n "${NAMESPACE}" ]; then
+          ns=(-n "${NAMESPACE}")
+          if ! kubectl get namespace "${NAMESPACE}" >/dev/null 2>&1; then
+            kubectl create namespace "${NAMESPACE}"
+          fi
+        fi
+
+        echo "Applying ${MANIFEST} to ${CLUSTER_NAME}."
+        kubectl apply -f "${MANIFEST}" "${ns[@]}"
+        if [ -n "${EXTRA_MANIFEST}" ]; then
+          echo "Applying ${EXTRA_MANIFEST} to ${CLUSTER_NAME}."
+          kubectl apply -f "${EXTRA_MANIFEST}" "${ns[@]}"
+        fi
+
+        echo "Setting ${container} to ${IMAGE} on deployment/${DEPLOYMENT_NAME}."
+        kubectl set image "deployment/${DEPLOYMENT_NAME}" "${container}=${IMAGE}" "${ns[@]}"
+        kubectl rollout status "deployment/${DEPLOYMENT_NAME}" "${ns[@]}" --timeout=300s

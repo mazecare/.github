@@ -1,0 +1,93 @@
+# Callable Node.js CI for services such as agent-service.
+# This file must stay workflow_call only. It does not build images or deploy.
+
+name: Node.js CI
+
+on:
+  workflow_call:
+    inputs:
+      node_version:
+        description: Node.js version. Must be 22 or 24.
+        required: false
+        type: string
+        default: "24"
+      build_command:
+        description: Compile command run after npm ci. Defaults to npx tsc.
+        required: false
+        type: string
+        default: npx tsc
+      working_directory:
+        description: Directory that contains package.json and package-lock.json.
+        required: false
+        type: string
+        default: "."
+      runs_on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout calling repository
+        uses: actions/checkout@v7
+
+      - name: Validate inputs
+        id: paths
+        shell: bash
+        env:
+          NODE_VERSION: ${{ inputs.node_version }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          case "${NODE_VERSION}" in
+            22|22.*|24|24.*) ;;
+            *)
+              echo "::error::node_version must be 22 or 24."
+              exit 1
+              ;;
+          esac
+          if [ -z "${BUILD_COMMAND}" ]; then
+            echo "::error::build_command must not be empty."
+            exit 1
+          fi
+          workdir="${WORKING_DIRECTORY}"
+          if [ "${workdir}" != "." ]; then
+            case "${workdir}" in
+              ""|/*|*..*)
+                echo "::error::working_directory must be a relative path inside the repository."
+                exit 1
+                ;;
+            esac
+          fi
+          if [ ! -f "${workdir}/package.json" ] || [ ! -f "${workdir}/package-lock.json" ]; then
+            echo "::error::${workdir} must contain package.json and package-lock.json."
+            exit 1
+          fi
+          echo "lock_file=${workdir}/package-lock.json" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+          cache-dependency-path: ${{ steps.paths.outputs.lock_file }}
+
+      - name: Install
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        run: npm ci
+
+      - name: Build
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: bash -euo pipefail -c "${BUILD_COMMAND}"

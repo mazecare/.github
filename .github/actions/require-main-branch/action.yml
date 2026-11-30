@@ -1,0 +1,17 @@
+name: Require main branch
+description: >
+  Fail closed unless the calling workflow ref is refs/heads/main.
+  bypass-prod is not an input and cannot override this check.
+
+runs:
+  using: composite
+  steps:
+    - name: Refuse refs other than main
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          echo "::error::Refusing to continue from '${GITHUB_REF:-}'. Docker pushes and GKE deploys run only when the calling workflow ref is refs/heads/main. A commit message containing bypass-prod cannot deploy or push from any other ref."
+          exit 1
+        fi
+        echo "Calling ref is refs/heads/main."

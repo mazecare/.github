@@ -1,0 +1,182 @@
+# Deploy the calling service to mazecare-hk-dev, then mazecare-hk-prod.
+# Fails closed unless the calling workflow ref is refs/heads/main.
+# bypass-prod may skip hk-prod only after that check. It never deploys a branch.
+# eu-prod is intentionally absent.
+# This file must stay workflow_call only.
+
+name: Deploy to GKE
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: Repository name under asia.gcr.io/mazecare-cicd.
+        required: true
+        type: string
+      image_tag:
+        description: Image tag. Empty uses github.run_number from this workflow run.
+        required: false
+        type: string
+        default: ""
+      deployment_name:
+        description: Kubernetes deployment name, for example auth-deployment.
+        required: true
+        type: string
+      container_name:
+        description: Container name for kubectl set image. Empty uses deployment_name.
+        required: false
+        type: string
+        default: ""
+      hk_dev_manifest:
+        description: hk-dev manifest path.
+        required: false
+        type: string
+        default: infra/mazecare-hk-dev/k8s.yaml
+      hk_dev_extra_manifest:
+        description: Optional second hk-dev manifest.
+        required: false
+        type: string
+        default: ""
+      hk_dev_namespace:
+        description: hk-dev namespace. Empty does not pass -n and does not create a namespace.
+        required: false
+        type: string
+        default: mazecare-hk-dev
+      hk_prod_manifest:
+        description: hk-prod manifest path.
+        required: false
+        type: string
+        default: infra/mazecare-hk-prod/k8s.yaml
+      hk_prod_extra_manifest:
+        description: Optional second hk-prod manifest.
+        required: false
+        type: string
+        default: ""
+      hk_prod_namespace:
+        description: hk-prod namespace. Empty does not pass -n and does not create a namespace.
+        required: false
+        type: string
+        default: mazecare-hk-prod
+      runs_on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    concurrency:
+      group: mazecare-gke-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Require main
+        uses: "$/.github/actions/require-main-branch"
+
+      - name: Checkout calling repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Decide prod and image
+        id: plan
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Refusing to deploy from '${GITHUB_REF:-}'. GKE deploys run only when the calling workflow ref is refs/heads/main. bypass-prod cannot override this."
+            exit 1
+          fi
+          if [[ ! "${IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]]; then
+            echo "::error::image_name must be a Container Registry repository name."
+            exit 1
+          fi
+          tag="${IMAGE_TAG}"
+          if [ -z "${tag}" ]; then
+            tag="${GITHUB_RUN_NUMBER}"
+          fi
+          if [[ ! "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::image_tag contains unsupported characters."
+            exit 1
+          fi
+          skip=false
+          if git log -1 --pretty=%B | grep -F -q -- "bypass-prod"; then
+            skip=true
+            echo "Commit message contains bypass-prod. hk-dev will deploy and hk-prod will be skipped."
+          fi
+          {
+            echo "skip=${skip}"
+            echo "image=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}:${tag}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve Google Cloud identity
+        id: gcp
+        uses: "$/.github/actions/resolve-gcp-identity"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: mazecare-cicd
+          workload_identity_provider: ${{ steps.gcp.outputs.workload_identity_provider }}
+          service_account: ${{ steps.gcp.outputs.service_account }}
+
+      - name: Ensure kubectl
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v kubectl >/dev/null 2>&1; then
+            version="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+            case "${version}" in
+              v[0-9]*) ;;
+              *)
+                echo "::error::Unexpected kubectl release '${version}'."
+                exit 1
+                ;;
+            esac
+            case "$(uname -m)" in
+              x86_64) karch=amd64 ;;
+              aarch64) karch=arm64 ;;
+              *)
+                echo "::error::Unsupported runner architecture $(uname -m)."
+                exit 1
+                ;;
+            esac
+            curl -fsSL -o "${RUNNER_TEMP}/kubectl" "https://dl.k8s.io/release/${version}/bin/linux/${karch}/kubectl"
+            sudo install -m 0755 "${RUNNER_TEMP}/kubectl" /usr/local/bin/kubectl
+          fi
+          kubectl version --client
+
+      - name: Deploy hk-dev
+        uses: "$/.github/actions/deploy-cluster"
+        with:
+          cluster_name: mazecare-hk-dev
+          location: asia-east2
+          project_id: mazecare-cicd
+          namespace: ${{ inputs.hk_dev_namespace }}
+          manifest: ${{ inputs.hk_dev_manifest }}
+          extra_manifest: ${{ inputs.hk_dev_extra_manifest }}
+          deployment_name: ${{ inputs.deployment_name }}
+          container_name: ${{ inputs.container_name }}
+          image: ${{ steps.plan.outputs.image }}
+
+      - name: Deploy hk-prod
+        if: ${{ steps.plan.outputs.skip == 'false' }}
+        uses: "$/.github/actions/deploy-cluster"
+        with:
+          cluster_name: mazecare-hk-prod
+          location: asia-east2
+          project_id: mazecare-cicd
+          namespace: ${{ inputs.hk_prod_namespace }}
+          manifest: ${{ inputs.hk_prod_manifest }}
+          extra_manifest: ${{ inputs.hk_prod_extra_manifest }}
+          deployment_name: ${{ inputs.deployment_name }}
+          container_name: ${{ inputs.container_name }}
+          image: ${{ steps.plan.outputs.image }}

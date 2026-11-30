@@ -1,0 +1,59 @@
+name: Resolve Google Cloud identity
+description: >
+  Read the organization Workload Identity Federation settings.
+  Fails if the provider resource name is missing or malformed.
+  Does not invent a project number or provider id.
+
+outputs:
+  workload_identity_provider:
+    description: Full Workload Identity Provider resource name from GCP_WORKLOAD_IDENTITY_PROVIDER.
+    value: ${{ steps.resolve.outputs.workload_identity_provider }}
+  service_account:
+    description: Service account email used for Workload Identity Federation.
+    value: ${{ steps.resolve.outputs.service_account }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      name: Resolve organization Workload Identity settings
+      shell: bash
+      env:
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+        GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      run: |
+        set -euo pipefail
+
+        provider="${GCP_WORKLOAD_IDENTITY_PROVIDER:-}"
+        service_account="${GCP_SERVICE_ACCOUNT:-}"
+
+        if [ -z "${provider}" ]; then
+          echo "::error::Organization variable GCP_WORKLOAD_IDENTITY_PROVIDER is not set. Set it to the full provider resource name: projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER. Do not commit a project number in this repository."
+          exit 1
+        fi
+
+        if [[ "${provider}" =~ [[:space:]] ]]; then
+          echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must not contain whitespace."
+          exit 1
+        fi
+
+        if [[ ! "${provider}" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9_-]+/providers/[a-z0-9_-]+$ ]]; then
+          echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must match projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER."
+          exit 1
+        fi
+
+        if [ -z "${service_account}" ]; then
+          service_account="mazecare-tech-service-account@mazecare-cicd.iam.gserviceaccount.com"
+        fi
+
+        if [[ ! "${service_account}" =~ ^[a-z0-9-]+@mazecare-cicd\.iam\.gserviceaccount\.com$ ]]; then
+          echo "::error::GCP_SERVICE_ACCOUNT must be a mazecare-cicd service account. The existing account is mazecare-tech-service-account@mazecare-cicd.iam.gserviceaccount.com."
+          exit 1
+        fi
+
+        {
+          echo "workload_identity_provider=${provider}"
+          echo "service_account=${service_account}"
+        } >> "${GITHUB_OUTPUT}"
+
+        echo "Using service account ${service_account}."

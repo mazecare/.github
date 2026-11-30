@@ -1,0 +1,145 @@
+# CI on every caller run. Docker push and GKE deploy run only for refs/heads/main.
+# This file must stay workflow_call only. It does not deploy when this repository runs.
+
+name: .NET service
+
+on:
+  workflow_call:
+    inputs:
+      solution:
+        description: Solution path relative to the repository root.
+        required: true
+        type: string
+      test_project:
+        description: Test project path. Leave empty to skip dotnet test.
+        required: false
+        type: string
+        default: ""
+      configuration:
+        description: Build configuration.
+        required: false
+        type: string
+        default: Release
+      dotnet_version:
+        description: SDK version for actions/setup-dotnet.
+        required: false
+        type: string
+        default: 11.0.x
+      image_name:
+        description: Repository name under asia.gcr.io/mazecare-cicd. Use the Jenkins DOCKER_NAME.
+        required: true
+        type: string
+      deployment_name:
+        description: Kubernetes deployment name.
+        required: true
+        type: string
+      container_name:
+        description: Container name for kubectl set image. Empty uses deployment_name.
+        required: false
+        type: string
+        default: ""
+      dockerfile:
+        description: Dockerfile path relative to the repository root.
+        required: false
+        type: string
+        default: Dockerfile
+      context:
+        description: Build context relative to the repository root.
+        required: false
+        type: string
+        default: "."
+      build_args:
+        description: Optional docker build-arg lines, one KEY=VALUE per line.
+        required: false
+        type: string
+        default: ""
+      image_tag:
+        description: Image tag. Empty uses github.run_number.
+        required: false
+        type: string
+        default: ""
+      hk_dev_manifest:
+        description: hk-dev manifest path.
+        required: false
+        type: string
+        default: infra/mazecare-hk-dev/k8s.yaml
+      hk_dev_extra_manifest:
+        description: Optional second hk-dev manifest.
+        required: false
+        type: string
+        default: ""
+      hk_dev_namespace:
+        description: hk-dev namespace.
+        required: false
+        type: string
+        default: mazecare-hk-dev
+      hk_prod_manifest:
+        description: hk-prod manifest path.
+        required: false
+        type: string
+        default: infra/mazecare-hk-prod/k8s.yaml
+      hk_prod_extra_manifest:
+        description: Optional second hk-prod manifest.
+        required: false
+        type: string
+        default: ""
+      hk_prod_namespace:
+        description: hk-prod namespace.
+        required: false
+        type: string
+        default: mazecare-hk-prod
+      runs_on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: "$/.github/workflows/dotnet-ci.yml"
+    with:
+      solution: ${{ inputs.solution }}
+      test_project: ${{ inputs.test_project }}
+      configuration: ${{ inputs.configuration }}
+      dotnet_version: ${{ inputs.dotnet_version }}
+      runs_on: ${{ inputs.runs_on }}
+
+  docker:
+    needs: ci
+    if: ${{ success() && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: "$/.github/workflows/docker-build-push.yml"
+    with:
+      image_name: ${{ inputs.image_name }}
+      dockerfile: ${{ inputs.dockerfile }}
+      context: ${{ inputs.context }}
+      build_args: ${{ inputs.build_args }}
+      runs_on: ${{ inputs.runs_on }}
+
+  deploy:
+    needs: docker
+    if: ${{ success() && needs.docker.result == 'success' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: "$/.github/workflows/deploy-gke.yml"
+    with:
+      image_name: ${{ inputs.image_name }}
+      image_tag: ${{ inputs.image_tag }}
+      deployment_name: ${{ inputs.deployment_name }}
+      container_name: ${{ inputs.container_name }}
+      hk_dev_manifest: ${{ inputs.hk_dev_manifest }}
+      hk_dev_extra_manifest: ${{ inputs.hk_dev_extra_manifest }}
+      hk_dev_namespace: ${{ inputs.hk_dev_namespace }}
+      hk_prod_manifest: ${{ inputs.hk_prod_manifest }}
+      hk_prod_extra_manifest: ${{ inputs.hk_prod_extra_manifest }}
+      hk_prod_namespace: ${{ inputs.hk_prod_namespace }}
+      runs_on: ${{ inputs.runs_on }}
