@@ -152,6 +152,8 @@ Set these as **organization** variables (Settings → Secrets and variables → 
 
 `GCP_SERVICE_ACCOUNT` defaults to that address when the variable is unset. The project **number** is not in this repository. Read it from GCP when creating the provider, then store the resulting resource name in the variable.
 
+`docker-build-push.yml` and `deploy-gke.yml` read these organization variables and pass them into `.github/actions/resolve-gcp-identity`. A composite action cannot use the `vars` context in `action.yml`. The runner rejects the file while loading it, before any step runs, and the deploy job never starts. Do not put `vars` expressions back into that action.
+
 **Secrets:** none. Do not copy the Jenkins JSON key (`mazecare-tech-service-account` / `mazecare-ci-cd`) into a GitHub secret. Authentication is `google-github-actions/auth@v2` with Workload Identity Federation.
 
 Workload Identity is not set up yet. An org admin needs to, in project `mazecare-cicd`:
