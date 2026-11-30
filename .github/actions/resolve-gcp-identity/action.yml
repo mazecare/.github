@@ -1,8 +1,24 @@
 name: Resolve Google Cloud identity
 description: >
-  Read the organization Workload Identity Federation settings.
-  Fails if the provider resource name is missing or malformed.
-  Does not invent a project number or provider id.
+  Validate the Workload Identity Federation provider and service account
+  supplied by the calling workflow. Composite actions cannot read the vars
+  context, so the workflow must pass GCP_WORKLOAD_IDENTITY_PROVIDER and
+  GCP_SERVICE_ACCOUNT in. Fails if the provider resource name is missing
+  or malformed. Does not invent a project number or provider id.
+
+inputs:
+  workload_identity_provider:
+    description: >
+      Full Workload Identity Provider resource name. Callers pass the
+      organization variable GCP_WORKLOAD_IDENTITY_PROVIDER.
+    required: true
+  service_account:
+    description: >
+      Service account email used for Workload Identity Federation. Callers
+      pass the organization variable GCP_SERVICE_ACCOUNT. Empty keeps the
+      existing mazecare-cicd default.
+    required: false
+    default: ""
 
 outputs:
   workload_identity_provider:
@@ -19,8 +35,8 @@ runs:
       name: Resolve organization Workload Identity settings
       shell: bash
       env:
-        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-        GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
+        GCP_SERVICE_ACCOUNT: ${{ inputs.service_account }}
       run: |
         set -euo pipefail
 

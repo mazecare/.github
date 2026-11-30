@@ -101,9 +101,14 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "Image ${image}:${GITHUB_RUN_NUMBER} and ${image}:latest"
 
+      # Composite action.yml cannot reference vars. Read the organization
+      # variables here and pass them in.
       - name: Resolve Google Cloud identity
         id: gcp
         uses: "$/.github/actions/resolve-gcp-identity"
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Authenticate to Google Cloud
         id: auth
