@@ -2,6 +2,10 @@
 # Fails closed unless the calling workflow ref is refs/heads/main.
 # bypass-prod may skip hk-prod only after that check. It never deploys a branch.
 # eu-prod is intentionally absent.
+# When the calling repository contains infra/mazecare-hk-dev/k8s-gateway.yaml
+# or infra/mazecare-hk-prod/k8s-gateway.yaml, that file is applied for the
+# matching cluster after the service manifest and before extra_manifest.
+# A missing file is skipped. infra/mazecare-eu-prod/k8s-gateway.yaml is not read.
 # This file must stay workflow_call only.
 
 name: Deploy to GKE

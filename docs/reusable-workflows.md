@@ -24,7 +24,17 @@ Inside a called workflow, `github.event_name` is `workflow_call`. The guard uses
 
 `mazecare-eu-prod` is not deployed. Manifests for it can stay in a service repo. A service that needs eu-prod has to add that deploy in its own repository. There is no shared input that turns it on.
 
-Deploy order is hk-dev, then hk-prod. hk-prod does not start if hk-dev fails. Each deploy runs `kubectl apply`, `kubectl set image`, and `kubectl rollout status` (300s). The container name defaults to the deployment name, which matches the current manifests (`auth-deployment`, `agent-deployment`).
+Deploy order is hk-dev, then hk-prod. hk-prod does not start if hk-dev fails. For each cluster, apply order is:
+
+1. The service manifest (`infra/mazecare-hk-dev/k8s.yaml` or `infra/mazecare-hk-prod/k8s.yaml`, unless the caller overrides it).
+2. `k8s-gateway.yaml` in that environment folder, when the file exists. hk-dev reads only `infra/mazecare-hk-dev/k8s-gateway.yaml`. hk-prod reads only `infra/mazecare-hk-prod/k8s-gateway.yaml`. A repository without that file skips this step. Callers do not pass the path.
+3. The optional extra manifest, when the caller set one.
+
+`infra/mazecare-eu-prod/k8s-gateway.yaml` is never applied. The deploy action refuses every cluster except `mazecare-hk-dev` and `mazecare-hk-prod`, and the Gateway path is taken from that allowlist rather than from the manifest directory.
+
+If the caller already passed `k8s-gateway.yaml` as the service manifest or the extra manifest, it is applied once.
+
+Then `kubectl set image` and `kubectl rollout status` (300s). The container name defaults to the deployment name, which matches the current manifests (`auth-deployment`, `agent-deployment`, `gateway-deployment`).
 
 ## Call from a service repository
 
@@ -103,6 +113,12 @@ jobs:
 
 Use `build_command: npm run build` only when that script exists. agent-service does not define one.
 
+### gateway-service
+
+gateway-service calls `dotnet-service.yml@main` and passes `k8s-httproute.yaml` as the extra manifest. Leave that input as the HTTPRoute. The Gateway file stays at `infra/mazecare-hk-dev/k8s-gateway.yaml` and `infra/mazecare-hk-prod/k8s-gateway.yaml`, and the shared deploy applies it when the file is present.
+
+Jenkins applies `k8s.yaml`, then `k8s-gateway.yaml`, then `k8s-httproute.yaml` on hk-dev and hk-prod. This workflow uses that order. There is still no shared eu-prod deploy. `infra/mazecare-eu-prod/` can stay in the service repository.
+
 ### Calling docker or deploy directly
 
 `dotnet-service.yml` and `node-service.yml` already skip docker and deploy off `main`. A repository that calls `docker-build-push.yml` or `deploy-gke.yml` itself should use the same `if`. If it forgets, those workflows still fail closed before they talk to Google.
@@ -172,6 +188,6 @@ Workload Identity is not set up yet. An org admin needs to, in project `mazecare
 | `dotnet-ci.yml` | Restore, build, and `dotnet test` when `test_project` is set |
 | `node-ci.yml` | `npm ci`, then `npx tsc` or `build_command` |
 | `docker-build-push.yml` | Main only. Push `:github.run_number` and `:latest` |
-| `deploy-gke.yml` | Main only. hk-dev, then hk-prod unless the commit message contains `bypass-prod` |
+| `deploy-gke.yml` | Main only. hk-dev, then hk-prod unless the commit message contains `bypass-prod`. Applies `k8s-gateway.yaml` for that cluster when the file exists |
 | `dotnet-service.yml` | CI, then docker and deploy on `main` |
 | `node-service.yml` | Same for Node.js |

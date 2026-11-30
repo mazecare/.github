@@ -2,7 +2,10 @@ name: Deploy one GKE cluster
 description: >
   Get GKE credentials, apply manifests, set the container image, and wait
   for the rollout. Refuses every ref except refs/heads/main, and only
-  accepts the hk-dev and hk-prod clusters in mazecare-cicd.
+  accepts the hk-dev and hk-prod clusters in mazecare-cicd. Applies
+  infra/mazecare-hk-dev/k8s-gateway.yaml or
+  infra/mazecare-hk-prod/k8s-gateway.yaml when that file exists in the
+  calling repository. Never selects infra/mazecare-eu-prod.
 
 inputs:
   cluster_name:
@@ -22,7 +25,9 @@ inputs:
     description: Manifest path relative to the calling repository root.
     required: true
   extra_manifest:
-    description: Optional second manifest, such as an HTTPRoute file.
+    description: >
+      Optional second manifest, such as an HTTPRoute file. Applied after
+      k8s-gateway.yaml when that Gateway file exists.
     required: false
     default: ""
   deployment_name:
@@ -39,7 +44,8 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Require main and validate the target before contacting GCP
+    - id: preflight
+      name: Require main and validate the target before contacting GCP
       shell: bash
       env:
         CLUSTER_NAME: ${{ inputs.cluster_name }}
@@ -64,8 +70,16 @@ runs:
           exit 1
         fi
 
+        # The path is chosen from the allowlist. Do not derive it from the
+        # manifest input: a caller override must not point this at eu-prod.
+        gateway_manifest=""
         case "${CLUSTER_NAME}" in
-          mazecare-hk-dev|mazecare-hk-prod) ;;
+          mazecare-hk-dev)
+            gateway_manifest="infra/mazecare-hk-dev/k8s-gateway.yaml"
+            ;;
+          mazecare-hk-prod)
+            gateway_manifest="infra/mazecare-hk-prod/k8s-gateway.yaml"
+            ;;
           *)
             echo "::error::Refusing cluster '${CLUSTER_NAME}'. eu-prod is not part of the shared deploy."
             exit 1
@@ -117,6 +131,31 @@ runs:
           require_file "${EXTRA_MANIFEST}" "extra_manifest"
         fi
 
+        normalize_path() {
+          local path="$1"
+          while [ "${path#./}" != "${path}" ]; do
+            path="${path#./}"
+          done
+          printf '%s' "${path}"
+        }
+
+        selected_gateway=""
+        if [ -f "${gateway_manifest}" ]; then
+          gateway_norm="$(normalize_path "${gateway_manifest}")"
+          manifest_norm="$(normalize_path "${MANIFEST}")"
+          extra_norm="$(normalize_path "${EXTRA_MANIFEST}")"
+          if [ "${gateway_norm}" = "${manifest_norm}" ] || { [ -n "${extra_norm}" ] && [ "${gateway_norm}" = "${extra_norm}" ]; }; then
+            echo "Gateway manifest ${gateway_manifest} is already included for ${CLUSTER_NAME}. Applying it once."
+          else
+            selected_gateway="${gateway_manifest}"
+            echo "Will apply ${gateway_manifest} to ${CLUSTER_NAME}."
+          fi
+        else
+          echo "No ${gateway_manifest} in the calling repository. Skipping the Gateway manifest for ${CLUSTER_NAME}."
+        fi
+
+        echo "gateway_manifest=${selected_gateway}" >> "${GITHUB_OUTPUT}"
+
     - name: Get GKE credentials
       uses: google-github-actions/get-gke-credentials@v2
       with:
@@ -131,6 +170,7 @@ runs:
         NAMESPACE: ${{ inputs.namespace }}
         MANIFEST: ${{ inputs.manifest }}
         EXTRA_MANIFEST: ${{ inputs.extra_manifest }}
+        GATEWAY_MANIFEST: ${{ steps.preflight.outputs.gateway_manifest }}
         DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
         CONTAINER_NAME: ${{ inputs.container_name }}
         IMAGE: ${{ inputs.image }}
@@ -149,6 +189,20 @@ runs:
             exit 1
             ;;
         esac
+
+        if [ -n "${GATEWAY_MANIFEST}" ]; then
+          case "${CLUSTER_NAME}:${GATEWAY_MANIFEST}" in
+            mazecare-hk-dev:infra/mazecare-hk-dev/k8s-gateway.yaml|mazecare-hk-prod:infra/mazecare-hk-prod/k8s-gateway.yaml) ;;
+            *)
+              echo "::error::Refusing gateway manifest '${GATEWAY_MANIFEST}' for cluster '${CLUSTER_NAME}'. eu-prod is not part of the shared deploy."
+              exit 1
+              ;;
+          esac
+          if [ ! -f "${GATEWAY_MANIFEST}" ]; then
+            echo "::error::gateway manifest not found: ${GATEWAY_MANIFEST}"
+            exit 1
+          fi
+        fi
 
         if ! command -v kubectl >/dev/null 2>&1; then
           echo "::error::kubectl is not installed on the runner."
@@ -170,6 +224,10 @@ runs:
 
         echo "Applying ${MANIFEST} to ${CLUSTER_NAME}."
         kubectl apply -f "${MANIFEST}" "${ns[@]}"
+        if [ -n "${GATEWAY_MANIFEST}" ]; then
+          echo "Applying ${GATEWAY_MANIFEST} to ${CLUSTER_NAME}."
+          kubectl apply -f "${GATEWAY_MANIFEST}" "${ns[@]}"
+        fi
         if [ -n "${EXTRA_MANIFEST}" ]; then
           echo "Applying ${EXTRA_MANIFEST} to ${CLUSTER_NAME}."
           kubectl apply -f "${EXTRA_MANIFEST}" "${ns[@]}"
