@@ -1,0 +1,157 @@
+# Build and push asia.gcr.io/mazecare-cicd/<image_name>.
+# Fails closed unless the calling workflow ref is refs/heads/main.
+# This file must stay workflow_call only.
+
+name: Docker build and push
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: Repository name under asia.gcr.io/mazecare-cicd. Use the Jenkins DOCKER_NAME.
+        required: true
+        type: string
+      dockerfile:
+        description: Dockerfile path relative to the repository root.
+        required: false
+        type: string
+        default: Dockerfile
+      context:
+        description: Build context relative to the repository root.
+        required: false
+        type: string
+        default: "."
+      build_args:
+        description: Optional docker build-arg lines, one KEY=VALUE per line.
+        required: false
+        type: string
+        default: ""
+      runs_on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+    outputs:
+      image:
+        description: Image repository without a tag.
+        value: ${{ jobs.push.outputs.image }}
+      tag:
+        description: github.run_number tag pushed with latest.
+        value: ${{ jobs.push.outputs.tag }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  push:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Require main
+        uses: "$/.github/actions/require-main-branch"
+
+      - name: Checkout calling repository
+        uses: actions/checkout@v7
+
+      - name: Resolve image
+        id: meta
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Refusing to push from '${GITHUB_REF:-}'. Image pushes run only when the calling workflow ref is refs/heads/main."
+            exit 1
+          fi
+          if [[ ! "${IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]]; then
+            echo "::error::image_name must be a Container Registry repository name."
+            exit 1
+          fi
+          case "${DOCKERFILE}" in
+            ""|/*|*..*)
+              echo "::error::dockerfile must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          case "${CONTEXT}" in
+            ""|/*|*..*)
+              echo "::error::context must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          if [ ! -f "${DOCKERFILE}" ]; then
+            echo "::error::dockerfile not found: ${DOCKERFILE}"
+            exit 1
+          fi
+          if [ ! -d "${CONTEXT}" ]; then
+            echo "::error::context not found: ${CONTEXT}"
+            exit 1
+          fi
+          image="asia.gcr.io/mazecare-cicd/${IMAGE_NAME}"
+          {
+            echo "image=${image}"
+            echo "tag=${GITHUB_RUN_NUMBER}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Image ${image}:${GITHUB_RUN_NUMBER} and ${image}:latest"
+
+      - name: Resolve Google Cloud identity
+        id: gcp
+        uses: "$/.github/actions/resolve-gcp-identity"
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          project_id: mazecare-cicd
+          workload_identity_provider: ${{ steps.gcp.outputs.workload_identity_provider }}
+          service_account: ${{ steps.gcp.outputs.service_account }}
+          token_format: access_token
+          create_credentials_file: false
+
+      - name: Log in to asia.gcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: asia.gcr.io
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build and push
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Refusing to push from '${GITHUB_REF:-}'. Image pushes run only when the calling workflow ref is refs/heads/main."
+            exit 1
+          fi
+          args=(docker build --no-cache --file "${DOCKERFILE}" --tag "${IMAGE}:${TAG}" --tag "${IMAGE}:latest")
+          if [ -n "${BUILD_ARGS}" ]; then
+            while IFS= read -r line || [ -n "${line}" ]; do
+              case "${line}" in
+                ""|\#*) continue ;;
+              esac
+              case "${line}" in
+                *=*) args+=(--build-arg "${line}") ;;
+                *)
+                  echo "::error::build_args lines must be KEY=VALUE."
+                  exit 1
+                  ;;
+              esac
+            done <<< "${BUILD_ARGS}"
+          fi
+          args+=("${CONTEXT}")
+          "${args[@]}"
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"

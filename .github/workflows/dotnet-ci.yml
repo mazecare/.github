@@ -1,0 +1,113 @@
+# Callable .NET CI. Runs on whatever ref the caller uses, including pull requests.
+# This file must stay workflow_call only. It does not build images or deploy.
+
+name: .NET CI
+
+on:
+  workflow_call:
+    inputs:
+      solution:
+        description: Solution path relative to the repository root.
+        required: true
+        type: string
+      test_project:
+        description: Test project path. Leave empty to skip dotnet test.
+        required: false
+        type: string
+        default: ""
+      configuration:
+        description: Build configuration.
+        required: false
+        type: string
+        default: Release
+      dotnet_version:
+        description: SDK version for actions/setup-dotnet.
+        required: false
+        type: string
+        default: 11.0.x
+      runs_on:
+        description: Runner label.
+        required: false
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout calling repository
+        uses: actions/checkout@v7
+
+      - name: Validate inputs
+        shell: bash
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          TEST_PROJECT: ${{ inputs.test_project }}
+          DOTNET_VERSION: ${{ inputs.dotnet_version }}
+        run: |
+          set -euo pipefail
+          case "${SOLUTION}" in
+            ""|/*|*..*)
+              echo "::error::solution must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          if [ ! -f "${SOLUTION}" ]; then
+            echo "::error::solution not found: ${SOLUTION}"
+            exit 1
+          fi
+          if [ -n "${TEST_PROJECT}" ]; then
+            case "${TEST_PROJECT}" in
+              /*|*..*)
+                echo "::error::test_project must be a relative path inside the repository."
+                exit 1
+                ;;
+            esac
+            if [ ! -f "${TEST_PROJECT}" ]; then
+              echo "::error::test_project not found: ${TEST_PROJECT}"
+              exit 1
+            fi
+          fi
+          case "${DOTNET_VERSION}" in
+            11.0.x|11.0.*) ;;
+            *)
+              echo "::error::dotnet_version must be 11.0.x."
+              exit 1
+              ;;
+          esac
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: Restore
+        shell: bash
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: dotnet restore "${SOLUTION}"
+
+      - name: Build
+        shell: bash
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: dotnet build "${SOLUTION}" --configuration "${CONFIGURATION}" --no-restore
+
+      - name: Test
+        if: ${{ inputs.test_project != '' }}
+        shell: bash
+        env:
+          TEST_PROJECT: ${{ inputs.test_project }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: dotnet test "${TEST_PROJECT}" --configuration "${CONFIGURATION}"
