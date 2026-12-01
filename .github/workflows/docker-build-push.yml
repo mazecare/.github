@@ -26,6 +26,14 @@ on:
         required: false
         type: string
         default: ""
+      push_latest:
+        description: >
+          Also tag and push latest from this build. Set false when the caller
+          promotes latest only after tests pass. The run_number tag is always
+          pushed. A failed test run must not move latest.
+        required: false
+        type: boolean
+        default: true
       runs_on:
         description: Runner label.
         required: false
@@ -36,7 +44,7 @@ on:
         description: Image repository without a tag.
         value: ${{ jobs.push.outputs.image }}
       tag:
-        description: github.run_number tag pushed with latest.
+        description: github.run_number tag pushed by this build.
         value: ${{ jobs.push.outputs.tag }}
 
 permissions:
@@ -99,7 +107,7 @@ jobs:
             echo "image=${image}"
             echo "tag=${GITHUB_RUN_NUMBER}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Image ${image}:${GITHUB_RUN_NUMBER} and ${image}:latest"
+          echo "Image ${image}:${GITHUB_RUN_NUMBER}"
 
       # Composite action.yml cannot reference vars. Read the organization
       # variables here and pass them in.
@@ -127,6 +135,17 @@ jobs:
           username: oauth2accesstoken
           password: ${{ steps.auth.outputs.access_token }}
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # Registry cache replaces docker build --no-cache. GitHub-hosted runners
+      # do not keep a local BuildKit cache. mode=max stores intermediate stages
+      # (the SDK build stage) on :buildcache. image-manifest=true writes a
+      # single OCI image manifest; Google Container Registry rejects the index
+      # BuildKit would write otherwise. :latest is imported when it exists so
+      # a build can reuse the last promoted image. Provenance and SBOM
+      # attestations are off so the pushed manifest stays a single-platform
+      # image GKE can pull. The access token is not printed.
       - name: Build and push
         shell: bash
         env:
@@ -135,13 +154,39 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           CONTEXT: ${{ inputs.context }}
           BUILD_ARGS: ${{ inputs.build_args }}
+          PUSH_LATEST: ${{ inputs.push_latest }}
+          BUILDKIT_PROGRESS: plain
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
             echo "::error::Refusing to push from '${GITHUB_REF:-}'. Image pushes run only when the calling workflow ref is refs/heads/main."
             exit 1
           fi
-          args=(docker build --no-cache --file "${DOCKERFILE}" --tag "${IMAGE}:${TAG}" --tag "${IMAGE}:latest")
+          case "${PUSH_LATEST}" in
+            true|false) ;;
+            *)
+              echo "::error::push_latest must be true or false."
+              exit 1
+              ;;
+          esac
+          args=(
+            docker buildx build
+            --file "${DOCKERFILE}"
+            --tag "${IMAGE}:${TAG}"
+            --cache-from "type=registry,ref=${IMAGE}:latest"
+            --cache-from "type=registry,ref=${IMAGE}:buildcache"
+            --cache-to "type=registry,ref=${IMAGE}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true"
+            --provenance=false
+            --sbom=false
+            --push
+          )
+          if [ "${PUSH_LATEST}" = "true" ]; then
+            args+=(--tag "${IMAGE}:latest")
+            echo "Pushing ${IMAGE}:${TAG} and ${IMAGE}:latest"
+          else
+            echo "Pushing ${IMAGE}:${TAG} only. :latest is not updated by this job."
+          fi
+          echo "Writing registry cache to ${IMAGE}:buildcache"
           if [ -n "${BUILD_ARGS}" ]; then
             while IFS= read -r line || [ -n "${line}" ]; do
               case "${line}" in
@@ -158,5 +203,3 @@ jobs:
           fi
           args+=("${CONTEXT}")
           "${args[@]}"
-          docker push "${IMAGE}:${TAG}"
-          docker push "${IMAGE}:latest"

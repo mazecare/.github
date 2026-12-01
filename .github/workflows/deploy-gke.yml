@@ -1,12 +1,13 @@
 # Deploy the calling service to mazecare-hk-dev, then mazecare-hk-prod.
 # Fails closed unless the calling workflow ref is refs/heads/main.
 # bypass-prod may skip hk-prod only after that check. It never deploys a branch.
-# integration_tests is off unless the caller sets it. When it is on, this job
-# waits for the hk-dev health URL and runs Category~Integration after hk-dev
-# and before hk-prod. HTTP 200 or 401 ends that wait early. If all 15 attempts
-# miss both, the wait logs a warning and the tests still run. The job fails
-# when the tests fail or when no integration test executed. bypass-tests
-# skips that stage only.
+# integration_tests is off unless the caller sets it. When it is on, and the
+# caller has not already published the Debug build, this workflow compiles that
+# project in a separate job. The deploy job downloads that output and runs
+# Category~Integration after hk-dev and before hk-prod. It does not poll a
+# health URL. The job fails when the tests fail or when no integration test
+# executed. bypass-tests skips that stage only. Callers that leave
+# integration_tests false do not start the build job.
 # eu-prod is intentionally absent.
 # When the calling repository contains infra/mazecare-hk-dev/k8s-gateway.yaml
 # or infra/mazecare-hk-prod/k8s-gateway.yaml, that file is applied for the
@@ -69,18 +70,18 @@ on:
         default: mazecare-hk-prod
       integration_tests:
         description: >
-          After hk-dev succeeds, wait for integration_health_url and run
-          Category~Integration before hk-prod. If the health URL never
-          returns HTTP 200 or 401, log a warning and still run the tests.
-          Off by default.
+          After hk-dev succeeds, run Category~Integration before hk-prod.
+          Off by default. Callers that leave this false do not start the
+          integration build job.
         required: false
         type: boolean
         default: false
       integration_health_url:
         description: >
-          HTTPS health URL on mazecare.com. Required when integration tests
-          run. Ignored when integration_tests is false or the commit message
-          contains bypass-tests.
+          HTTPS URL on mazecare.com. Required when integration tests run.
+          It is validated and written to the log. It is not polled. Ignored
+          when integration_tests is false or the commit message contains
+          bypass-tests.
         required: false
         type: string
         default: ""
@@ -89,6 +90,22 @@ on:
           Test project for Category~Integration. Required when integration
           tests run. Ignored when integration_tests is false or the commit
           message contains bypass-tests.
+        required: false
+        type: string
+        default: ""
+      integration_build_handled:
+        description: >
+          true when the caller already ran the integration build job, including
+          a bypass-tests skip. false makes this workflow compile the test
+          project itself. dotnet-service sets this. Direct callers leave it false.
+        required: false
+        type: string
+        default: "false"
+      integration_build_tag:
+        description: >
+          integration-build-<run_number> tag the caller already pushed. Empty
+          when this workflow should publish that tag, or when tests will not
+          run. The tag is a test-build archive, not the service image.
         required: false
         type: string
         default: ""
@@ -115,7 +132,70 @@ permissions:
   id-token: write
 
 jobs:
+  # Does not start when integration_tests is false, or when the caller already
+  # built (or skipped for bypass-tests). Runs in parallel with nothing else in
+  # this workflow unless the caller started an earlier build. dotnet-service
+  # starts that earlier build beside the image build and passes handled=true.
+  build-integration-tests:
+    name: Build integration tests
+    if: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' && inputs.integration_build_handled != 'true' && !cancelled() }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - name: Checkout calling repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Decide whether to build
+        id: prep
+        shell: bash
+        env:
+          TEST_PROJECT: ${{ inputs.integration_test_project }}
+        run: |
+          set -euo pipefail
+          if git log -1 --pretty=%B | grep -F -q -- "bypass-tests"; then
+            echo "Commit message contains bypass-tests. Integration test build will be skipped."
+            echo "build=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          case "${TEST_PROJECT}" in
+            ""|/*|*..*)
+              echo "::error::integration_test_project must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          if [[ "${TEST_PROJECT}" =~ [[:space:]] ]]; then
+            echo "::error::integration_test_project must not contain whitespace."
+            exit 1
+          fi
+          if [ ! -f "${TEST_PROJECT}" ]; then
+            echo "::error::integration_test_project not found: ${TEST_PROJECT}"
+            exit 1
+          fi
+          echo "build=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish integration test build
+        id: publish
+        if: ${{ steps.prep.outputs.build == 'true' }}
+        uses: "$/.github/actions/publish-integration-build"
+        with:
+          test_project: ${{ inputs.integration_test_project }}
+          dotnet_version: ${{ inputs.dotnet_version }}
+          image_name: ${{ inputs.image_name }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
   deploy:
+    needs: build-integration-tests
+    if: >-
+      always() &&
+      (needs.build-integration-tests.result == 'success' || needs.build-integration-tests.result == 'skipped')
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 60
     concurrency:
@@ -137,6 +217,7 @@ jobs:
           IMAGE_NAME: ${{ inputs.image_name }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           INTEGRATION_TESTS: ${{ inputs.integration_tests }}
+          REQUESTED_TAG: ${{ inputs.integration_build_tag || needs.build-integration-tests.outputs.tag || '' }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
@@ -171,10 +252,19 @@ jobs:
           else
             echo "Integration tests are off."
           fi
+          build_tag="${REQUESTED_TAG:-}"
+          if [ -n "${build_tag}" ]; then
+            if [[ ! "${build_tag}" =~ ^integration-build-[0-9]+$ ]]; then
+              echo "::error::integration build tag is invalid."
+              exit 1
+            fi
+          fi
           {
             echo "skip=${skip}"
             echo "run_integration_tests=${run_integration_tests}"
             echo "image=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}:${tag}"
+            echo "image_repository=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}"
+            echo "integration_build_tag=${build_tag}"
           } >> "${GITHUB_OUTPUT}"
 
       # Composite action.yml cannot reference vars. Read the organization
@@ -187,11 +277,14 @@ jobs:
           service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - name: Authenticate to Google Cloud
+        id: auth
         uses: google-github-actions/auth@v2
         with:
           project_id: mazecare-cicd
           workload_identity_provider: ${{ steps.gcp.outputs.workload_identity_provider }}
           service_account: ${{ steps.gcp.outputs.service_account }}
+          token_format: access_token
+          create_credentials_file: true
 
       - name: Ensure kubectl
         shell: bash
@@ -283,7 +376,7 @@ jobs:
           fi
 
           echo "Integration test project: ${TEST_PROJECT}"
-          echo "Health URL: ${HEALTH_URL}"
+          echo "Recorded URL (not polled): ${HEALTH_URL}"
           echo "MAILSLURP_API_KEY is present."
 
       - name: Set up .NET for integration tests
@@ -292,66 +385,59 @@ jobs:
         with:
           dotnet-version: ${{ inputs.dotnet_version }}
 
-      - name: Build integration tests
+      - name: Log in to asia.gcr.io for the integration test build
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' && steps.plan.outputs.integration_build_tag != '' }}
+        uses: docker/login-action@v4
+        with:
+          registry: asia.gcr.io
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      # Prefer the archive published by the earlier build job. Compile here
+      # only when that archive is missing or was built on a different workspace
+      # path. dotnet test below always uses --no-build.
+      - name: Get integration test build
         if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
         shell: bash
         env:
           TEST_PROJECT: ${{ inputs.integration_test_project }}
+          IMAGE: ${{ steps.plan.outputs.image_repository }}
+          INTEGRATION_BUILD_TAG: ${{ steps.plan.outputs.integration_build_tag }}
+          NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
           set -euo pipefail
-          dotnet restore "${TEST_PROJECT}"
-          dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
-
-      - name: Wait for hk-dev health
-        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
-        shell: bash
-        env:
-          HEALTH_URL: ${{ inputs.integration_health_url }}
-        run: |
-          set -euo pipefail
-
-          if [ "${#HEALTH_URL}" -gt 300 ]; then
-            echo "::error::integration_health_url is too long."
-            exit 1
+          built=false
+          if [ -n "${INTEGRATION_BUILD_TAG}" ]; then
+            if [[ ! "${INTEGRATION_BUILD_TAG}" =~ ^integration-build-[0-9]+$ ]]; then
+              echo "::error::integration build tag is invalid."
+              exit 1
+            fi
+            echo "Downloading Debug test build ${IMAGE}:${INTEGRATION_BUILD_TAG}"
+            if docker pull "${IMAGE}:${INTEGRATION_BUILD_TAG}"; then
+              recorded="$(docker image inspect --format '{{ index .Config.Labels "mazecare.workspace" }}' "${IMAGE}:${INTEGRATION_BUILD_TAG}")"
+              if [ "${recorded}" = "${GITHUB_WORKSPACE}" ]; then
+                cid="$(docker create "${IMAGE}:${INTEGRATION_BUILD_TAG}")"
+                docker cp "${cid}:/build.tar.gz" "${RUNNER_TEMP}/integration-build.tar.gz"
+                docker rm "${cid}" >/dev/null
+                tar -C "${GITHUB_WORKSPACE}" -xzf "${RUNNER_TEMP}/integration-build.tar.gz"
+                built=true
+                echo "Restored the Debug test build from ${IMAGE}:${INTEGRATION_BUILD_TAG}"
+              else
+                echo "::warning::Prebuilt test output was created at '${recorded}', this runner uses '${GITHUB_WORKSPACE}'. Building here instead."
+              fi
+            else
+              echo "::warning::Could not pull ${IMAGE}:${INTEGRATION_BUILD_TAG}. Building in this job."
+            fi
           fi
-          url_lower="$(printf '%s' "${HEALTH_URL}" | tr '[:upper:]' '[:lower:]')"
-          health_url_re='^https://([a-z0-9-]+\.)*mazecare\.com(:[0-9]{1,5})?(/[a-z0-9._~/-]*)?$'
-          if [[ ! "${url_lower}" =~ ${health_url_re} ]]; then
-            echo "::error::integration_health_url must be an https URL on mazecare.com, with no userinfo, query, or fragment."
-            exit 1
+          if [ "${built}" != true ]; then
+            dotnet restore "${TEST_PROJECT}"
+            dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
           fi
 
-          echo "Waiting for ${HEALTH_URL} to return HTTP 200 or 401 (15 attempts, 2s apart)."
-          for attempt in {1..15}; do
-            status="000"
-            if captured="$(curl --proto '=https' --proto-redir '=https' -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 --retry 0 "${HEALTH_URL}")"; then
-              status="${captured}"
-            fi
-            if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
-              status="000"
-            fi
-            case "${status}" in
-              200|401)
-                echo "Service is reachable (HTTP ${status}) on attempt ${attempt}."
-                exit 0
-                ;;
-            esac
-            echo "Service not ready (HTTP ${status}). Attempt ${attempt}/15."
-            if [ "${attempt}" -lt 15 ]; then
-              sleep 2
-            fi
-          done
-
-          # gateway-service Jenkins stage "Integration tests of mazecare-hk-dev"
-          # runs dotnet test after this loop even when it never saw HTTP 200
-          # or 401. This step stays successful. The test step fails the job
-          # when the tests fail or when no integration test executed.
-          echo "::warning::Health check did not return HTTP 200 or 401 after 15 attempts (last HTTP ${status}). Continuing to integration tests."
-
-      # gateway-service sets VSTestTestCaseFilter to
-      # FullyQualifiedName~GatewayService.Tests.Unit when GITHUB_ACTIONS=true.
+      # gateway-service sets VSTestTestCaseFilter to Category=Unit when
+      # GITHUB_ACTIONS=true and the property was not already set.
       # dotnet test --no-build evaluates that property again. --filter is
       # forwarded as the MSBuild global property VSTestTestCaseFilter, and -p:
       # sets the same property to Category~Integration. A global property
@@ -360,12 +446,16 @@ jobs:
       # --filter were dropped. An environment variable would not win, because
       # the project file overrides environment properties. dotnet-ci.yml does
       # not set this property, so the unit filter still applies there.
+      # No extra xUnit parallel settings are passed here. Gateway integration
+      # tests share one collection and live hk-dev state; forcing more
+      # parallelism belongs in that test project, not in this workflow.
       - name: Run hk-dev integration tests
         if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
         shell: bash
         env:
           TEST_PROJECT: ${{ inputs.integration_test_project }}
           MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
+          NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |

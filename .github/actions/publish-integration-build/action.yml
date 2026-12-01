@@ -1,0 +1,190 @@
+name: Publish integration test build
+description: >
+  Build the Debug integration test project and push the bin, obj, and NuGet
+  output as asia.gcr.io/mazecare-cicd/<image_name>:integration-build-<run_number>.
+  That tag is not a service image and is never deployed. The access token used
+  to log in to the registry is not printed.
+
+inputs:
+  test_project:
+    description: Test project path relative to the repository root.
+    required: true
+  dotnet_version:
+    description: SDK version for actions/setup-dotnet. Must be 11.0.x.
+    required: true
+  image_name:
+    description: Repository name under asia.gcr.io/mazecare-cicd.
+    required: true
+  workload_identity_provider:
+    description: >
+      Full Workload Identity Provider resource name. The calling workflow
+      passes the organization variable GCP_WORKLOAD_IDENTITY_PROVIDER.
+    required: true
+  service_account:
+    description: >
+      Service account email. The calling workflow passes
+      GCP_SERVICE_ACCOUNT. Empty keeps the mazecare-cicd default.
+    required: false
+    default: ""
+
+outputs:
+  tag:
+    description: integration-build-<run_number> tag that was pushed.
+    value: ${{ steps.pack.outputs.tag }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate integration test build
+      id: validate
+      shell: bash
+      env:
+        TEST_PROJECT: ${{ inputs.test_project }}
+        DOTNET_VERSION: ${{ inputs.dotnet_version }}
+        IMAGE_NAME: ${{ inputs.image_name }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
+        GCP_SERVICE_ACCOUNT: ${{ inputs.service_account }}
+      run: |
+        set -euo pipefail
+        if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+          echo "::error::Refusing to publish an integration test build from '${GITHUB_REF:-}'."
+          exit 1
+        fi
+        case "${DOTNET_VERSION}" in
+          11.0.x|11.0.*) ;;
+          *)
+            echo "::error::dotnet_version must be 11.0.x."
+            exit 1
+            ;;
+        esac
+        case "${TEST_PROJECT}" in
+          ""|/*|*..*)
+            echo "::error::integration_test_project must be a relative path inside the repository."
+            exit 1
+            ;;
+        esac
+        if [[ "${TEST_PROJECT}" =~ [[:space:]] ]]; then
+          echo "::error::integration_test_project must not contain whitespace."
+          exit 1
+        fi
+        if [ ! -f "${TEST_PROJECT}" ]; then
+          echo "::error::integration_test_project not found: ${TEST_PROJECT}"
+          exit 1
+        fi
+        if [[ ! "${IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]]; then
+          echo "::error::image_name must be a Container Registry repository name."
+          exit 1
+        fi
+        provider="${GCP_WORKLOAD_IDENTITY_PROVIDER:-}"
+        service_account="${GCP_SERVICE_ACCOUNT:-}"
+        if [ -z "${provider}" ]; then
+          echo "::error::Organization variable GCP_WORKLOAD_IDENTITY_PROVIDER is not set. Set it to the full provider resource name: projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER. Do not commit a project number in this repository."
+          exit 1
+        fi
+        if [[ "${provider}" =~ [[:space:]] ]]; then
+          echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must not contain whitespace."
+          exit 1
+        fi
+        if [[ ! "${provider}" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9_-]+/providers/[a-z0-9_-]+$ ]]; then
+          echo "::error::GCP_WORKLOAD_IDENTITY_PROVIDER must match projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER."
+          exit 1
+        fi
+        if [ -z "${service_account}" ]; then
+          service_account="mazecare-tech-service-account@mazecare-cicd.iam.gserviceaccount.com"
+        fi
+        if [[ ! "${service_account}" =~ ^[a-z0-9-]+@mazecare-cicd\.iam\.gserviceaccount\.com$ ]]; then
+          echo "::error::GCP_SERVICE_ACCOUNT must be a mazecare-cicd service account. The existing account is mazecare-tech-service-account@mazecare-cicd.iam.gserviceaccount.com."
+          exit 1
+        fi
+        {
+          echo "service_account=${service_account}"
+          echo "image=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}"
+        } >> "${GITHUB_OUTPUT}"
+        echo "Integration test project: ${TEST_PROJECT}"
+        echo "Using service account ${service_account}."
+
+    - name: Set up .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ inputs.dotnet_version }}
+
+    - name: Build integration tests
+      shell: bash
+      env:
+        TEST_PROJECT: ${{ inputs.test_project }}
+        NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
+        DOTNET_NOLOGO: "1"
+        DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      run: |
+        set -euo pipefail
+        dotnet restore "${TEST_PROJECT}"
+        dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
+
+    - name: Set up Buildx
+      uses: docker/setup-buildx-action@v4
+
+    - name: Authenticate to Google Cloud
+      id: auth
+      uses: google-github-actions/auth@v2
+      with:
+        project_id: mazecare-cicd
+        workload_identity_provider: ${{ inputs.workload_identity_provider }}
+        service_account: ${{ steps.validate.outputs.service_account }}
+        token_format: access_token
+        create_credentials_file: false
+
+    - name: Log in to asia.gcr.io
+      uses: docker/login-action@v4
+      with:
+        registry: asia.gcr.io
+        username: oauth2accesstoken
+        password: ${{ steps.auth.outputs.access_token }}
+
+    - name: Push integration test build
+      id: pack
+      shell: bash
+      env:
+        IMAGE: ${{ steps.validate.outputs.image }}
+        WORKSPACE_PATH: ${{ github.workspace }}
+        BUILDKIT_PROGRESS: plain
+      run: |
+        set -euo pipefail
+        tag="integration-build-${GITHUB_RUN_NUMBER}"
+        if [[ ! "${tag}" =~ ^integration-build-[0-9]+$ ]]; then
+          echo "::error::Refusing to push an unexpected integration build tag."
+          exit 1
+        fi
+        stage="${RUNNER_TEMP}/integration-build-image"
+        rm -rf "${stage}"
+        mkdir -p "${stage}"
+        list="${RUNNER_TEMP}/integration-build-files.txt"
+        : > "${list}"
+        if [ ! -d "nuget-packages" ]; then
+          echo "::error::NuGet packages directory was not created."
+          exit 1
+        fi
+        echo "nuget-packages" >> "${list}"
+        found_output=false
+        while IFS= read -r dir; do
+          rel="${dir#./}"
+          printf '%s\n' "${rel}" >> "${list}"
+          found_output=true
+        done < <(find . \( -path ./nuget-packages -o -path ./.git \) -prune -o -type d \( -name bin -o -name obj \) -print)
+        if [ "${found_output}" != true ]; then
+          echo "::error::dotnet build did not produce bin or obj directories."
+          exit 1
+        fi
+        tar -C "${GITHUB_WORKSPACE}" -czf "${stage}/build.tar.gz" -T "${list}"
+        du -h "${stage}/build.tar.gz"
+        # LABEL records the workspace path baked into project.assets.json.
+        # The deploy job extracts this archive only when its workspace matches.
+        printf 'FROM scratch\nLABEL mazecare.workspace="%s"\nCOPY build.tar.gz /build.tar.gz\n' "${WORKSPACE_PATH}" > "${stage}/Dockerfile"
+        docker buildx build \
+          --file "${stage}/Dockerfile" \
+          --tag "${IMAGE}:${tag}" \
+          --provenance=false \
+          --sbom=false \
+          --push \
+          "${stage}"
+        echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+        echo "Pushed ${IMAGE}:${tag}. This tag is a test-build archive, not a service image."

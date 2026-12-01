@@ -102,6 +102,12 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: dotnet build "${SOLUTION}" --configuration "${CONFIGURATION}" --no-restore
 
+      # xUnit runs tests from different collections in parallel by default
+      # (each class is its own collection unless [Collection] says otherwise).
+      # These settings make that explicit for the shared CI job. MaxParallelThreads
+      # 0 uses one worker per logical CPU. ParallelizeAssembly is left unset so a
+      # project xunit.runner.json can still choose it. This is not applied to
+      # gateway integration tests; those share live hk-dev state.
       - name: Test
         if: ${{ inputs.test_project != '' }}
         shell: bash
@@ -110,4 +116,20 @@ jobs:
           CONFIGURATION: ${{ inputs.configuration }}
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-        run: dotnet test "${TEST_PROJECT}" --configuration "${CONFIGURATION}"
+        run: |
+          set -euo pipefail
+          settings="${RUNNER_TEMP}/xunit-parallel.runsettings"
+          cat > "${settings}" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <RunSettings>
+            <RunConfiguration>
+              <DisableParallelization>false</DisableParallelization>
+              <MaxCpuCount>0</MaxCpuCount>
+            </RunConfiguration>
+            <xUnit>
+              <ParallelizeTestCollections>true</ParallelizeTestCollections>
+              <MaxParallelThreads>0</MaxParallelThreads>
+            </xUnit>
+          </RunSettings>
+          EOF
+          dotnet test "${TEST_PROJECT}" --configuration "${CONFIGURATION}" --settings "${settings}"
