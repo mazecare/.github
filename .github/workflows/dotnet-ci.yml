@@ -1,10 +1,19 @@
 # Callable .NET CI. Runs on whatever ref the caller uses, including pull requests.
 # This file must stay workflow_call only. It does not build images or deploy.
+# package_build uploads the build output as an Actions artifact on the caller
+# run. Deploy downloads it from that same run. This workflow does not grant
+# actions: write. Same-run upload uses the runner artifact token.
 
 name: .NET CI
 
 on:
   workflow_call:
+    outputs:
+      debug_build_artifact:
+        description: >
+          Artifact name for this run's Debug build, or empty when nothing
+          was uploaded. The name includes the caller run id and attempt.
+        value: ${{ jobs.test.outputs.debug_build_artifact }}
     inputs:
       solution:
         description: Solution path relative to the repository root.
@@ -30,6 +39,16 @@ on:
         required: false
         type: string
         default: ubuntu-latest
+      package_build:
+        description: >
+          Restore into the workspace NuGet folder and, after a successful
+          Debug build, upload bin, obj, and that folder for a later
+          dotnet test --no-build. Off by default. A bypass-tests commit
+          message skips the upload. Callers that leave this false keep the
+          normal restore and do not upload.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,6 +57,8 @@ jobs:
   test:
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 30
+    outputs:
+      debug_build_artifact: ${{ steps.record.outputs.name }}
     steps:
       - name: Checkout calling repository
         uses: actions/checkout@v7
@@ -84,6 +105,16 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ inputs.dotnet_version }}
+
+      # Later --no-build tests resolve packages from the path stored in
+      # project.assets.json. Keep that path inside the workspace only when
+      # the build will be uploaded. Other callers keep the runner NuGet cache.
+      - name: Keep NuGet packages in the workspace
+        if: ${{ success() && inputs.package_build }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "NUGET_PACKAGES=${GITHUB_WORKSPACE}/nuget-packages" >> "${GITHUB_ENV}"
 
       - name: Restore
         shell: bash
@@ -133,3 +164,109 @@ jobs:
           </RunSettings>
           EOF
           dotnet test "${TEST_PROJECT}" --configuration "${CONFIGURATION}" --settings "${settings}"
+
+      # The archive is the bin, obj, and NuGet output of this job, not a
+      # container image. The name includes the caller run id and attempt so a
+      # rerun does not collide with the previous attempt. Upload uses the
+      # runner artifact token for this caller run. Do not add actions: write:
+      # callers grant contents: read only, and a called workflow cannot raise
+      # that. A failed upload does not fail the unit tests. Deploy compiles
+      # Debug when the artifact is absent.
+      - name: Pack Debug build
+        id: package
+        if: ${{ success() && inputs.package_build }}
+        shell: bash
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          name="debug-test-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ ! "${name}" =~ ^debug-test-build-[0-9]+-[0-9]+$ ]]; then
+            echo "::warning::Refusing to upload a Debug build under an unexpected artifact name. Deploy will compile Debug."
+            exit 0
+          fi
+          if [ "${CONFIGURATION}" != "Debug" ]; then
+            echo "::warning::Not uploading the unit-test build because configuration is not Debug. Deploy will compile Debug."
+            exit 0
+          fi
+          if git log -1 --pretty=%B | grep -F -q -- "bypass-tests"; then
+            echo "Commit message contains bypass-tests. Debug build artifact will not be uploaded."
+            exit 0
+          fi
+          stage="${RUNNER_TEMP}/debug-test-artifact"
+          # Do not run this subshell as an `if` command. Bash 5.2 ignores
+          # set -e for the whole command, including a nested set -e.
+          set +e
+          (
+            set -euo pipefail
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            if [ ! -d "nuget-packages" ]; then
+              echo "NuGet packages directory was not created."
+              exit 1
+            fi
+            list="${RUNNER_TEMP}/debug-test-build-files.txt"
+            : > "${list}"
+            printf '%s\n' "nuget-packages" >> "${list}"
+            found_output=false
+            while IFS= read -r dir; do
+              rel="${dir#./}"
+              case "${rel}" in
+                ""|/*|*..*)
+                  echo "Refusing to archive ${rel}."
+                  exit 1
+                  ;;
+              esac
+              printf '%s\n' "${rel}" >> "${list}"
+              found_output=true
+            done < <(find . \( -path ./nuget-packages -o -path ./.git \) -prune -o -type d \( -name bin -o -name obj \) -print)
+            if [ "${found_output}" != true ]; then
+              echo "dotnet build did not produce bin or obj directories."
+              exit 1
+            fi
+            tar -C "${GITHUB_WORKSPACE}" -czf "${stage}/debug-test-build.tar.gz" -T "${list}"
+            printf '%s\n' "${GITHUB_WORKSPACE}" > "${stage}/workspace.txt"
+            printf '%s\n' "Debug" > "${stage}/configuration.txt"
+            du -h "${stage}/debug-test-build.tar.gz"
+          )
+          status=$?
+          set -euo pipefail
+          if [ "${status}" -ne 0 ]; then
+            echo "::warning::Could not pack the Debug build. Deploy will compile Debug."
+            exit 0
+          fi
+          {
+            echo "name=${name}"
+            echo "path=${stage}/"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Debug test build
+        id: upload
+        if: ${{ success() && steps.package.outputs.name != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Record Debug build artifact
+        id: record
+        if: ${{ success() && inputs.package_build }}
+        shell: bash
+        env:
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          ARTIFACT_NAME: ${{ steps.package.outputs.name }}
+        run: |
+          set -euo pipefail
+          if [ "${UPLOAD_OUTCOME}" = "success" ] && [[ "${ARTIFACT_NAME}" =~ ^debug-test-build-[0-9]+-[0-9]+$ ]]; then
+            echo "name=${ARTIFACT_NAME}" >> "${GITHUB_OUTPUT}"
+            echo "Uploaded Debug build artifact ${ARTIFACT_NAME}."
+            exit 0
+          fi
+          echo "name=" >> "${GITHUB_OUTPUT}"
+          if [ -n "${ARTIFACT_NAME}" ]; then
+            echo "::warning::Debug build artifact ${ARTIFACT_NAME} was not uploaded. Deploy will compile Debug if tests run."
+          fi

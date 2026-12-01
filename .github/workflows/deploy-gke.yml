@@ -2,12 +2,14 @@
 # Fails closed unless the calling workflow ref is refs/heads/main.
 # bypass-prod may skip hk-prod only after that check. It never deploys a branch.
 # integration_tests is off unless the caller sets it. When it is on, and the
-# caller has not already published the Debug build, this workflow compiles that
-# project in a separate job. The deploy job downloads that output and runs
-# Category~Integration after hk-dev and before hk-prod. It does not poll a
-# health URL. The job fails when the tests fail or when no integration test
-# executed. bypass-tests skips that stage only. Callers that leave
-# integration_tests false do not start the build job.
+# HEAD commit does not contain bypass-tests, this job runs Category~Integration
+# after hk-dev and before hk-prod. It uses the Debug build artifact from the
+# same caller run when that artifact is present, and compiles Debug here when
+# the artifact is missing or cannot be unpacked. It does not pull a registry
+# archive and it does not poll a health URL. The job fails when the tests fail
+# or when no integration test executed. bypass-tests skips that stage only.
+# Callers that leave integration_tests false do not download an artifact or
+# compile the test project.
 # eu-prod is intentionally absent.
 # When the calling repository contains infra/mazecare-hk-dev/k8s-gateway.yaml
 # or infra/mazecare-hk-prod/k8s-gateway.yaml, that file is applied for the
@@ -71,8 +73,10 @@ on:
       integration_tests:
         description: >
           After hk-dev succeeds, run Category~Integration before hk-prod.
-          Off by default. Callers that leave this false do not start the
-          integration build job.
+          Off by default. When this is true, deploy uses the Debug build
+          artifact named by integration_build_artifact, and compiles Debug
+          in this job when that artifact is missing. Callers that leave this
+          false do not download an artifact or compile the test project.
         required: false
         type: boolean
         default: false
@@ -93,19 +97,11 @@ on:
         required: false
         type: string
         default: ""
-      integration_build_handled:
+      integration_build_artifact:
         description: >
-          true when the caller already ran the integration build job, including
-          a bypass-tests skip. false makes this workflow compile the test
-          project itself. dotnet-service sets this. Direct callers leave it false.
-        required: false
-        type: string
-        default: "false"
-      integration_build_tag:
-        description: >
-          integration-build-<run_number> tag the caller already pushed. Empty
-          when this workflow should publish that tag, or when tests will not
-          run. The tag is a test-build archive, not the service image.
+          Artifact name uploaded by the unit-test job in this same caller run.
+          Empty, or a missing archive, compiles Debug in this job. The name
+          includes the caller run id and attempt. This is not an image tag.
         required: false
         type: string
         default: ""
@@ -132,70 +128,7 @@ permissions:
   id-token: write
 
 jobs:
-  # Does not start when integration_tests is false, or when the caller already
-  # built (or skipped for bypass-tests). Runs in parallel with nothing else in
-  # this workflow unless the caller started an earlier build. dotnet-service
-  # starts that earlier build beside the image build and passes handled=true.
-  build-integration-tests:
-    name: Build integration tests
-    if: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' && inputs.integration_build_handled != 'true' && !cancelled() }}
-    runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
-    steps:
-      - name: Checkout calling repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
-      - name: Decide whether to build
-        id: prep
-        shell: bash
-        env:
-          TEST_PROJECT: ${{ inputs.integration_test_project }}
-        run: |
-          set -euo pipefail
-          if git log -1 --pretty=%B | grep -F -q -- "bypass-tests"; then
-            echo "Commit message contains bypass-tests. Integration test build will be skipped."
-            echo "build=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          case "${TEST_PROJECT}" in
-            ""|/*|*..*)
-              echo "::error::integration_test_project must be a relative path inside the repository."
-              exit 1
-              ;;
-          esac
-          if [[ "${TEST_PROJECT}" =~ [[:space:]] ]]; then
-            echo "::error::integration_test_project must not contain whitespace."
-            exit 1
-          fi
-          if [ ! -f "${TEST_PROJECT}" ]; then
-            echo "::error::integration_test_project not found: ${TEST_PROJECT}"
-            exit 1
-          fi
-          echo "build=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Publish integration test build
-        id: publish
-        if: ${{ steps.prep.outputs.build == 'true' }}
-        uses: "$/.github/actions/publish-integration-build"
-        with:
-          test_project: ${{ inputs.integration_test_project }}
-          dotnet_version: ${{ inputs.dotnet_version }}
-          image_name: ${{ inputs.image_name }}
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
   deploy:
-    needs: build-integration-tests
-    if: >-
-      always() &&
-      (needs.build-integration-tests.result == 'success' || needs.build-integration-tests.result == 'skipped')
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 60
     concurrency:
@@ -217,7 +150,6 @@ jobs:
           IMAGE_NAME: ${{ inputs.image_name }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           INTEGRATION_TESTS: ${{ inputs.integration_tests }}
-          REQUESTED_TAG: ${{ inputs.integration_build_tag || needs.build-integration-tests.outputs.tag || '' }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
@@ -256,19 +188,10 @@ jobs:
           else
             echo "Integration tests are off."
           fi
-          build_tag="${REQUESTED_TAG:-}"
-          if [ -n "${build_tag}" ]; then
-            if [[ ! "${build_tag}" =~ ^integration-build-[0-9]+$ ]]; then
-              echo "::error::integration build tag is invalid."
-              exit 1
-            fi
-          fi
           {
             echo "skip=${skip}"
             echo "run_integration_tests=${run_integration_tests}"
             echo "image=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}:${tag}"
-            echo "image_repository=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}"
-            echo "integration_build_tag=${build_tag}"
           } >> "${GITHUB_OUTPUT}"
 
       # Composite action.yml cannot reference vars. Read the organization
@@ -389,95 +312,105 @@ jobs:
         with:
           dotnet-version: ${{ inputs.dotnet_version }}
 
-      - name: Log in to asia.gcr.io for the integration test build
-        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' && steps.plan.outputs.integration_build_tag != '' }}
-        uses: docker/login-action@v4
-        with:
-          registry: asia.gcr.io
-          username: oauth2accesstoken
-          password: ${{ steps.auth.outputs.access_token }}
+      # Same-run download uses the runner artifact token. Do not pass run-id
+      # or github-token: that switches to the REST API and needs actions: read,
+      # which callers do not grant and a called workflow cannot add. A missing
+      # artifact is compiled below. Callers that leave integration_tests false
+      # do not run this step.
+      - name: Check Debug build artifact name
+        id: artifact
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        shell: bash
+        env:
+          ARTIFACT_NAME: ${{ inputs.integration_build_artifact }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARTIFACT_NAME}" ]; then
+            echo "No Debug build artifact was passed. This job will compile Debug."
+            echo "download=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [[ ! "${ARTIFACT_NAME}" =~ ^debug-test-build-[0-9]+-[0-9]+$ ]]; then
+            echo "::warning::Debug build artifact name is invalid. This job will compile Debug."
+            echo "download=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          {
+            echo "download=true"
+            echo "name=${ARTIFACT_NAME}"
+          } >> "${GITHUB_OUTPUT}"
 
-      # Prefer the archive published by the earlier build job. Compile here
-      # only when that archive is missing, was built on a different workspace
-      # path, or cannot be unpacked. dotnet test below always uses --no-build.
-      # An invalid integration-build tag still fails the job. Callers that
-      # leave integration_tests false do not run this step.
+      - name: Download Debug test build
+        id: download
+        if: ${{ success() && steps.artifact.outputs.download == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/debug-test-build
+
+      # Prefer the artifact from the unit-test job in this same run. Compile
+      # here when it is missing, the workspace path differs, the archive is
+      # not a Debug build, or it cannot be unpacked. dotnet test below always
+      # uses --no-build.
       - name: Get integration test build
         if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
         shell: bash
         env:
           TEST_PROJECT: ${{ inputs.integration_test_project }}
-          IMAGE: ${{ steps.plan.outputs.image_repository }}
-          INTEGRATION_BUILD_TAG: ${{ steps.plan.outputs.integration_build_tag }}
+          ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
           set -euo pipefail
 
-          # Invoked from `if`, which disables set -e for the whole function
-          # on bash 5.2. Check every command. The archive image is scratch
-          # and has no ENTRYPOINT. docker create without a command exits
-          # "no command specified" and creates nothing. `unused` is stored
-          # on the container and is not executed; the container is only a
-          # filesystem for docker cp. Do not docker start it.
-          restore_archive() {
-            local image_ref="$1"
-            local project="$2"
-            local name="mazecare-integration-archive"
-            local archive="${RUNNER_TEMP}/integration-build.tar.gz"
-            local project_dir=""
-            docker rm -f "${name}" >/dev/null 2>&1 || true
-            rm -f "${archive}"
-            if ! docker create --name "${name}" "${image_ref}" unused >/dev/null; then
-              docker rm -f "${name}" >/dev/null 2>&1 || true
-              return 1
-            fi
-            if ! docker cp "${name}:/build.tar.gz" "${archive}"; then
-              docker rm -f "${name}" >/dev/null 2>&1 || true
-              return 1
-            fi
-            docker rm -f "${name}" >/dev/null 2>&1 || true
-            if ! tar -C "${GITHUB_WORKSPACE}" -xzf "${archive}"; then
-              return 1
-            fi
-            project_dir="$(dirname "${project}")"
-            if [ ! -d "${GITHUB_WORKSPACE}/${project_dir}/bin" ] && [ ! -d "${GITHUB_WORKSPACE}/${project_dir}/obj" ]; then
-              echo "::warning::Unpacked archive did not contain build output for ${project}."
-              return 1
-            fi
-            if [ ! -d "${GITHUB_WORKSPACE}/nuget-packages" ]; then
-              echo "::warning::Unpacked archive did not contain nuget-packages."
-              return 1
-            fi
-            return 0
+          clean_build_output() {
+            rm -rf "${GITHUB_WORKSPACE}/nuget-packages"
+            find "${GITHUB_WORKSPACE}" \
+              \( -path "${GITHUB_WORKSPACE}/.git" -o -path "${GITHUB_WORKSPACE}/nuget-packages" \) -prune \
+              -o -type d \( -name bin -o -name obj \) -prune -exec rm -rf {} +
           }
 
-          built=false
-          if [ -n "${INTEGRATION_BUILD_TAG}" ]; then
-            if [[ ! "${INTEGRATION_BUILD_TAG}" =~ ^integration-build-[0-9]+$ ]]; then
-              echo "::error::integration build tag is invalid."
-              exit 1
-            fi
-            echo "Downloading Debug test build ${IMAGE}:${INTEGRATION_BUILD_TAG}"
-            if docker pull "${IMAGE}:${INTEGRATION_BUILD_TAG}"; then
-              if ! recorded="$(docker image inspect --format '{{ index .Config.Labels "mazecare.workspace" }}' "${IMAGE}:${INTEGRATION_BUILD_TAG}")"; then
-                echo "::warning::Could not read the workspace label from ${IMAGE}:${INTEGRATION_BUILD_TAG}. Building in this job."
-              elif [ "${recorded}" = "${GITHUB_WORKSPACE}" ]; then
-                if restore_archive "${IMAGE}:${INTEGRATION_BUILD_TAG}" "${TEST_PROJECT}"; then
-                  built=true
-                  echo "Restored the Debug test build from ${IMAGE}:${INTEGRATION_BUILD_TAG}"
-                else
-                  echo "::warning::Could not unpack ${IMAGE}:${INTEGRATION_BUILD_TAG}. Building in this job."
-                fi
-              else
-                echo "::warning::Prebuilt test output was created at '${recorded}', this runner uses '${GITHUB_WORKSPACE}'. Building here instead."
-              fi
+          restored=false
+          if [ "${DOWNLOAD_OUTCOME}" = "success" ]; then
+            download_dir="${RUNNER_TEMP}/debug-test-build"
+            archive="${download_dir}/debug-test-build.tar.gz"
+            workspace_file="${download_dir}/workspace.txt"
+            config_file="${download_dir}/configuration.txt"
+            if [ ! -f "${archive}" ] || [ ! -f "${workspace_file}" ] || [ ! -f "${config_file}" ]; then
+              echo "::warning::Debug build artifact did not contain the expected files. Building in this job."
             else
-              echo "::warning::Could not pull ${IMAGE}:${INTEGRATION_BUILD_TAG}. Building in this job."
+              recorded_workspace="$(head -n 1 "${workspace_file}" | tr -d '\r')"
+              recorded_config="$(head -n 1 "${config_file}" | tr -d '\r')"
+              project_dir="$(dirname "${TEST_PROJECT}")"
+              unsafe=false
+              if tar -tzf "${archive}" | grep -E '(^/|(^|/)\.\.(/|$))' >/dev/null; then
+                unsafe=true
+              fi
+              if [ "${unsafe}" = true ]; then
+                echo "::warning::Debug build artifact contains an unsafe path. Building in this job."
+              elif [ "${recorded_config}" != "Debug" ]; then
+                echo "::warning::Debug build artifact configuration is '${recorded_config}'. Building in this job."
+              elif [ "${recorded_workspace}" != "${GITHUB_WORKSPACE}" ]; then
+                echo "::warning::Prebuilt test output was created at '${recorded_workspace}', this runner uses '${GITHUB_WORKSPACE}'. Building here instead."
+              elif ! tar -C "${GITHUB_WORKSPACE}" -xzf "${archive}"; then
+                echo "::warning::Could not unpack the Debug build artifact. Building in this job."
+              elif { [ ! -d "${GITHUB_WORKSPACE}/${project_dir}/bin" ] && [ ! -d "${GITHUB_WORKSPACE}/${project_dir}/obj" ]; } || [ ! -d "${GITHUB_WORKSPACE}/nuget-packages" ]; then
+                echo "::warning::Unpacked artifact did not contain the Debug build for ${TEST_PROJECT}."
+              else
+                restored=true
+                echo "Restored the Debug test build from artifact ${ARTIFACT_NAME}."
+              fi
             fi
+          else
+            echo "::warning::Debug build artifact is not available from this run. Building in this job."
           fi
-          if [ "${built}" != true ]; then
+
+          if [ "${restored}" != true ]; then
+            clean_build_output
+            echo "Compiling ${TEST_PROJECT} in Debug."
             dotnet restore "${TEST_PROJECT}"
             dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
           fi
