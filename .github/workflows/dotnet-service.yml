@@ -1,4 +1,6 @@
 # CI on every caller run. Docker push and GKE deploy run only for refs/heads/main.
+# integration_tests is off unless the caller sets it. The deploy job then runs
+# those tests after hk-dev and before hk-prod.
 # This file must stay workflow_call only. It does not deploy when this repository runs.
 
 name: .NET service
@@ -88,11 +90,41 @@ on:
         required: false
         type: string
         default: mazecare-hk-prod
+      integration_tests:
+        description: >
+          After hk-dev succeeds, wait for integration_health_url and run
+          Category~Integration before hk-prod. Off by default.
+        required: false
+        type: boolean
+        default: false
+      integration_health_url:
+        description: >
+          HTTPS health URL on mazecare.com. Required when integration tests
+          run. Ignored when integration_tests is false or the commit message
+          contains bypass-tests.
+        required: false
+        type: string
+        default: ""
+      integration_test_project:
+        description: >
+          Test project for Category~Integration. Required when integration
+          tests run. Ignored when integration_tests is false or the commit
+          message contains bypass-tests.
+        required: false
+        type: string
+        default: ""
       runs_on:
         description: Runner label.
         required: false
         type: string
         default: ubuntu-latest
+    secrets:
+      MAILSLURP_API_KEY:
+        description: >
+          MailSlurp API key. Required only when integration tests run. The
+          value is not printed. Pass the calling repository secret through.
+          This workflow does not contain a key.
+        required: false
 
 permissions:
   contents: read
@@ -142,4 +174,10 @@ jobs:
       hk_prod_manifest: ${{ inputs.hk_prod_manifest }}
       hk_prod_extra_manifest: ${{ inputs.hk_prod_extra_manifest }}
       hk_prod_namespace: ${{ inputs.hk_prod_namespace }}
+      integration_tests: ${{ inputs.integration_tests }}
+      integration_health_url: ${{ inputs.integration_health_url }}
+      integration_test_project: ${{ inputs.integration_test_project }}
+      dotnet_version: ${{ inputs.dotnet_version }}
       runs_on: ${{ inputs.runs_on }}
+    secrets:
+      MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
