@@ -3,7 +3,10 @@
 # bypass-prod may skip hk-prod only after that check. It never deploys a branch.
 # integration_tests is off unless the caller sets it. When it is on, this job
 # waits for the hk-dev health URL and runs Category~Integration after hk-dev
-# and before hk-prod. bypass-tests skips that stage only.
+# and before hk-prod. HTTP 200 or 401 ends that wait early. If all 15 attempts
+# miss both, the wait logs a warning and the tests still run. The job fails
+# when the tests fail or when no integration test executed. bypass-tests
+# skips that stage only.
 # eu-prod is intentionally absent.
 # When the calling repository contains infra/mazecare-hk-dev/k8s-gateway.yaml
 # or infra/mazecare-hk-prod/k8s-gateway.yaml, that file is applied for the
@@ -67,7 +70,9 @@ on:
       integration_tests:
         description: >
           After hk-dev succeeds, wait for integration_health_url and run
-          Category~Integration before hk-prod. Off by default.
+          Category~Integration before hk-prod. If the health URL never
+          returns HTTP 200 or 401, log a warning and still run the tests.
+          Off by default.
         required: false
         type: boolean
         default: false
@@ -339,8 +344,11 @@ jobs:
             fi
           done
 
-          echo "::error::Health check did not return HTTP 200 or 401 after 15 attempts. hk-prod will not deploy."
-          exit 1
+          # gateway-service Jenkins stage "Integration tests of mazecare-hk-dev"
+          # runs dotnet test after this loop even when it never saw HTTP 200
+          # or 401. This step stays successful. The test step fails the job
+          # when the tests fail or when no integration test executed.
+          echo "::warning::Health check did not return HTTP 200 or 401 after 15 attempts (last HTTP ${status}). Continuing to integration tests."
 
       # gateway-service sets VSTestTestCaseFilter to
       # FullyQualifiedName~GatewayService.Tests.Unit when GITHUB_ACTIONS=true.

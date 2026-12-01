@@ -93,7 +93,9 @@ on:
       integration_tests:
         description: >
           After hk-dev succeeds, wait for integration_health_url and run
-          Category~Integration before hk-prod. Off by default.
+          Category~Integration before hk-prod. If the health URL never
+          returns HTTP 200 or 401, log a warning and still run the tests.
+          Off by default.
         required: false
         type: boolean
         default: false
