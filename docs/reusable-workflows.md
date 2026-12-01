@@ -22,11 +22,17 @@ Inside a called workflow, `github.event_name` is `workflow_call`. The guard uses
 | --- | --- | --- | --- |
 | hk-dev, then hk-prod | `mazecare-hk-dev`, then `mazecare-hk-prod` | `asia-east2` | `mazecare-hk-dev`, `mazecare-hk-prod` |
 | Project | `mazecare-cicd` | | |
-| Images | `asia.gcr.io/mazecare-cicd/<image_name>` | tags `github.run_number` and `latest` | |
+| Images | `asia.gcr.io/mazecare-cicd/<image_name>` | tags `github.run_number` and `latest`, plus registry cache `:buildcache` | |
 
 `mazecare-eu-prod` is not deployed. Manifests for it can stay in a service repo. A service that needs eu-prod has to add that deploy in its own repository. There is no shared input that turns it on.
 
-Deploy order is hk-dev, then optional integration tests, then hk-prod. hk-prod does not start if hk-dev fails. When integration tests are required, hk-prod does not start if those tests fail or if no integration test executed. A health URL that never returns HTTP 200 or 401 logs a warning and the tests still run, so that wait alone does not skip hk-prod. For each cluster, apply order is:
+On `main`, `dotnet-service.yml` runs unit tests and the image build at the same time. The build pushes `${IMAGE}:${GITHUB_RUN_NUMBER}` and the registry cache. It does not push `:latest`. A promote job needs both the unit-test job and the build, then retags that run number as `:latest`. Deploy needs the unit tests and the run-number image, and it runs only on `refs/heads/main`. If unit tests fail, `:latest` stays where it is and deploy does not run. The run-number tag may already be in the registry. That is acceptable.
+
+`node-service.yml` still runs CI, then the image build. That build pushes both the run-number tag and `:latest`, because `push_latest` defaults to true. A direct call of `docker-build-push.yml` does the same unless it sets `push_latest: false`.
+
+The image build uses Buildx. It does not pass `--no-cache`. It imports cache from `:latest` and from `:buildcache`, and it writes `:buildcache` back with `mode=max` so the SDK stage of a multi-stage Dockerfile is reused. The cache manifest is a single OCI image (`image-manifest=true`), which Google Container Registry accepts. Provenance and SBOM attestations are off so the service image stays a single-platform manifest. Jenkins keeps a local builder cache on its agent. GitHub-hosted runners do not, so the cache lives in the registry. A missing cache tag does not fail the build.
+
+Deploy order is hk-dev, then optional integration tests, then hk-prod. hk-prod does not start if hk-dev fails. When integration tests are required, hk-prod does not start if those tests fail or if no integration test executed. For each cluster, apply order is:
 
 1. The service manifest (`infra/mazecare-hk-dev/k8s.yaml` or `infra/mazecare-hk-prod/k8s.yaml`, unless the caller overrides it).
 2. `k8s-gateway.yaml` in that environment folder, when the file exists. hk-dev reads only `infra/mazecare-hk-dev/k8s-gateway.yaml`. hk-prod reads only `infra/mazecare-hk-prod/k8s-gateway.yaml`. A repository without that file skips this step. Callers do not pass the path.
@@ -40,13 +46,13 @@ Then `kubectl set image` and `kubectl rollout status` (300s). The container name
 
 ## Optional integration tests after hk-dev
 
-Off unless the caller sets `integration_tests: true` on `dotnet-service.yml` or `deploy-gke.yml`. `node-service.yml` does not forward these inputs. A service that omits them deploys hk-dev and then hk-prod exactly as before, and it does not need `MAILSLURP_API_KEY`.
+Off unless the caller sets `integration_tests: true` on `dotnet-service.yml` or `deploy-gke.yml`. `node-service.yml` does not forward these inputs. A service that omits them deploys hk-dev and then hk-prod exactly as before, and it does not need `MAILSLURP_API_KEY`. Callers that leave `integration_tests` false do not start the integration build job.
 
-When `integration_tests` is true and the HEAD commit message does not contain `bypass-tests`, `deploy-gke.yml` does this after hk-dev succeeds and before hk-prod:
+When `integration_tests` is true and the HEAD commit message does not contain `bypass-tests`:
 
-1. Require `integration_health_url`, `integration_test_project`, and the workflow secret `MAILSLURP_API_KEY`. The secret is the caller's repository or organization Actions secret. This repository does not store a key. The value is passed only into the prepare step and the test step. It is not printed.
-2. Build that test project with `dotnet build --configuration Debug`. The deploy job checks out a fresh tree, so the Debug build has to happen here. CI may have used `configuration: Release` on another runner. `--no-build` would have nothing to run without this build. The SDK is the caller's `dotnet_version` (`11.0.x` by default).
-3. Poll the health URL up to 15 times, 2 seconds apart. Each request allows 15 seconds. HTTP 200 or 401 ends the wait early. When all 15 attempts return another status, including a connection error recorded as HTTP 000, the step logs a warning and continues to the integration tests. The step stays successful. Redirects are not followed. This matches the gateway-service Jenkins stage `Integration tests of mazecare-hk-dev`, which runs `dotnet test` after the same loop whether or not it saw HTTP 200 or 401.
+1. `dotnet-service.yml` compiles `integration_test_project` in Debug in a job that starts with unit tests and the image build. That job pushes `asia.gcr.io/mazecare-cicd/<image_name>:integration-build-<run_number>`. The tag is an archive of `bin`, `obj`, and the NuGet packages. It is not a service image and it is not deployed. A direct caller of `deploy-gke.yml` that does not pass that tag gets the same publish from a job inside `deploy-gke.yml`.
+2. After hk-dev succeeds, and before hk-prod, the deploy job requires `integration_health_url`, `integration_test_project`, and the workflow secret `MAILSLURP_API_KEY`. The secret is the caller's repository or organization Actions secret. This repository does not store a key. The value is passed only into the prepare step and the test step. It is not printed. The URL is checked and written to the log. The workflow does not call it. `https://api-hk-dev.mazecare.com/health` returns HTTP 404 because the app has no `/health` route. Do not add that route to make a wait succeed.
+3. The deploy job pulls the `integration-build-<run_number>` archive when the workspace path matches the machine that built it, then runs `dotnet test --no-build`. If the archive is missing, or the workspace path differs, the deploy job compiles Debug itself and still runs `dotnet test --no-build`. The SDK is the caller's `dotnet_version` (`11.0.x` by default). CI may have used `configuration: Release` on another runner.
 4. Run:
 
    ```bash
@@ -62,15 +68,15 @@ When `integration_tests` is true and the HEAD commit message does not contain `b
 
    `MAILSLURP_API_KEY` is set in the environment for that step. The step also writes a TRX file under the runner temp directory and fails if fewer than one test executed. A zero-test result does not deploy hk-prod. The TRX file is not uploaded.
 
-The health URL is an `https` URL whose host is `mazecare.com` or a subdomain of it, with no userinfo, query, or fragment. It is written to the log. Do not put a credential in it. gateway-service uses `https://api-hk-dev.mazecare.com/health`.
+The URL input is an `https` URL whose host is `mazecare.com` or a subdomain of it, with no userinfo, query, or fragment. It is written to the log. Do not put a credential in it. gateway-service still passes `https://api-hk-dev.mazecare.com/health`. The workflow does not call it.
 
-A failed integration test, or a run that executed no integration test, leaves the new image on hk-dev and skips hk-prod. The health wait logs a warning and still reaches those tests, and hk-prod still runs when the tests pass. `mazecare-eu-prod` stays out of this stage.
+A failed integration test, or a run that executed no integration test, leaves the new image on hk-dev and skips hk-prod. hk-prod still runs when the tests pass. If the Debug build job fails, deploy does not start, so hk-dev stays on the previous image. `:latest` can still move when unit tests passed, because promotion does not wait for this build. `mazecare-eu-prod` stays out of this stage. `bypass-tests` skips the build and the test run.
 
 The deploy job timeout is 60 minutes so the test run has room after the rollouts.
 
 ### VSTestTestCaseFilter
 
-gateway-service's test project sets `VSTestTestCaseFilter` to `FullyQualifiedName~GatewayService.Tests.Unit` when `GITHUB_ACTIONS` is `true`. That keeps the unfiltered `dotnet test` in `dotnet-ci.yml` on unit tests. The same property is evaluated again by `dotnet test --no-build`, and it would exclude `Category~Integration`.
+gateway-service's test project sets `VSTestTestCaseFilter` to `Category=Unit` when `GITHUB_ACTIONS` is `true` and that property is empty. That keeps the unfiltered `dotnet test` in `dotnet-ci.yml` on unit tests. The same property is evaluated again by `dotnet test --no-build`, and it would exclude `Category~Integration`.
 
 The integration step sets the MSBuild global property `VSTestTestCaseFilter` to `Category~Integration`. `dotnet test --filter` is forwarded as that same property. A global property replaces the project-file value for this step, so the unit-only filter does not apply. Callers leave the test project as it is.
 
@@ -101,9 +107,9 @@ jobs:
       MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
 ```
 
-`test_project` is still the CI project. `integration_test_project` is the project built and run after hk-dev. For gateway-service they are the same csproj. A caller of `deploy-gke.yml` passes the same three inputs, `dotnet_version` when it is not `11.0.x`, and the same secret.
+`test_project` is still the CI project. `integration_test_project` is the project compiled early and executed after hk-dev. For gateway-service they are the same csproj. A caller of `deploy-gke.yml` passes the same three inputs, `dotnet_version` when it is not `11.0.x`, and the same secret. It does not pass `integration_build_tag`. `deploy-gke.yml` publishes that archive itself.
 
-`bypass-tests` in the HEAD commit message skips steps 1–4 and still deploys hk-prod, unless the message also contains `bypass-prod`.
+`bypass-tests` in the HEAD commit message skips the integration build and the test run, and still deploys hk-prod, unless the message also contains `bypass-prod`.
 
 ## Call from a service repository
 
@@ -139,7 +145,7 @@ jobs:
 
 `image_name` is the Jenkins `DOCKER_NAME` (`auth`, `accounting`), not the GitHub repository name.
 
-Pull requests run restore, build, and tests. Pushing `main` also builds the image and deploys hk-dev, then hk-prod. Integration tests run between those deploys only when `integration_tests` is true.
+Pull requests run restore, build, and tests. Pushing `main` runs unit tests in parallel with the image build, promotes `:latest` after those tests pass, then deploys hk-dev and hk-prod. Integration tests run between those deploys only when `integration_tests` is true.
 
 ### .NET CI only
 
@@ -154,7 +160,7 @@ jobs:
       test_project: tests/AuthService.Tests/AuthService.Tests.csproj
 ```
 
-`dotnet test` runs only when `test_project` is non-empty. The SDK is `11.0.x` via `actions/setup-dotnet`.
+`dotnet test` runs only when `test_project` is non-empty. The SDK is `11.0.x` via `actions/setup-dotnet`. The test step passes a runsettings file that keeps xUnit's default: tests in different collections run in parallel, and `MaxParallelThreads` 0 uses one worker per logical CPU. Each test class is its own collection unless the project marks a `[Collection]`. `ParallelizeAssembly` is not set, so a project `xunit.runner.json` still decides that. This does not turn on extra workers for NUnit, and it does not shard tests. The integration-test step does not use this file.
 
 ### Node.js (agent-service)
 
@@ -188,7 +194,9 @@ gateway-service calls `dotnet-service.yml@main` and passes `k8s-httproute.yaml` 
 
 Jenkins applies `k8s.yaml`, then `k8s-gateway.yaml`, then `k8s-httproute.yaml` on hk-dev and hk-prod. This workflow uses that order. There is still no shared eu-prod deploy. `infra/mazecare-eu-prod/` can stay in the service repository.
 
-Jenkins then waits for `https://api-hk-dev.mazecare.com/health` (15 attempts, 2 seconds apart) and runs `Category~Integration` before hk-prod, unless the commit message contains `bypass-tests`. The wait continues into the tests when the URL never returns HTTP 200 or 401. Opt in with the inputs in [Optional integration tests after hk-dev](#optional-integration-tests-after-hk-dev). Until gateway-service sets `integration_tests: true` and passes `MAILSLURP_API_KEY`, its GitHub deploy does not run that stage.
+Jenkins still polls `https://api-hk-dev.mazecare.com/health` before `Category~Integration`. GitHub does not. That URL returns HTTP 404, so the old loop never saw HTTP 200 or 401. The GitHub job runs the tests after hk-dev succeeds, then hk-prod if they pass, unless the commit message contains `bypass-tests`. gateway-service already sets `integration_tests: true` and passes `MAILSLURP_API_KEY`. See [Optional integration tests after hk-dev](#optional-integration-tests-after-hk-dev).
+
+Gateway integration tests are already allowed to run different collections in parallel (`xunit.runner.json` sets `parallelizeTestCollections` and `parallelizeAssembly`). The integration classes share `SharedTenantCollection`, so xUnit runs that collection one test class at a time. They talk to live hk-dev and MailSlurp through a shared fixture. This repository does not add a sharding matrix or extra in-process flags for that run. Changing that parallelism belongs in `GatewayService.Tests`.
 
 ### Calling docker or deploy directly
 
@@ -216,7 +224,7 @@ jobs:
       deployment_name: auth-deployment
 ```
 
-Keep docker and deploy in the **same workflow run** so the deployed tag is that run's `github.run_number`. `image_tag` overrides the tag if you need a different one.
+Keep docker and deploy in the **same workflow run** so the deployed tag is that run's `github.run_number`. `image_tag` overrides the tag if you need a different one. The example above pushes `:latest` from the build, which is the default. `dotnet-service.yml` sets `push_latest: false` and promotes `:latest` only after unit tests pass.
 
 Optional `build_args` is one `KEY=VALUE` per line, for Dockerfiles that still take `APP_NAME`.
 
@@ -226,7 +234,11 @@ In `mazecare/.github`, set Actions → General → Access to allow repositories 
 
 Add `gha-creds-*.json` to each service `.dockerignore` so a credential file cannot be copied into an image.
 
-The cluster API must be reachable from the runner (`ubuntu-latest` by default). Pass `runs_on` if a service needs a self-hosted runner. A self-hosted runner has to be on Actions runner 2.336.0 or newer, because these workflows reference sibling actions with `$/`.
+The cluster API must be reachable from the runner (`ubuntu-latest` by default). On a private repository that label is a GitHub-hosted runner with 2 vCPU, 8 GB RAM, and 14 GB SSD, currently the Ubuntu 24.04 image. The same label on a public repository is 4 vCPU and 16 GB. Mazecare service repositories are private, so they get the 2-vCPU runner.
+
+No workflow in the organization references a larger-runner label or `self-hosted`. Recent gateway jobs used `ubuntu-latest` in the `GitHub Actions` runner group. These workflows stay on `ubuntu-latest`. A label that is not configured fails the job. An org owner enables larger runners under Settings → Actions → Runners on GitHub Team or GitHub Enterprise Cloud, picks a size and a label, and then a caller passes that label as `runs_on`. Larger runners are billed per minute. This repository does not change billing. Docker builds and the integration-test compile are the jobs that would use a larger runner once a label exists. Unit-test jobs are left on `ubuntu-latest`.
+
+Pass `runs_on` if a service needs a self-hosted runner. A self-hosted runner has to be on Actions runner 2.336.0 or newer, because these workflows reference sibling actions with `$/`.
 
 ## Variables and secrets
 
@@ -258,9 +270,10 @@ Workload Identity is not set up yet. An org admin needs to, in project `mazecare
 
 | File | When it runs |
 | --- | --- |
-| `dotnet-ci.yml` | Restore, build, and `dotnet test` when `test_project` is set |
+| `dotnet-ci.yml` | Restore, build, and `dotnet test` when `test_project` is set. Unit tests in different xUnit collections run in parallel |
 | `node-ci.yml` | `npm ci`, then `npx tsc` or `build_command` |
-| `docker-build-push.yml` | Main only. Push `:github.run_number` and `:latest` |
-| `deploy-gke.yml` | Main only. hk-dev, optional `Category~Integration` tests, then hk-prod unless the commit message contains `bypass-prod`. `bypass-tests` skips the tests. Applies `k8s-gateway.yaml` for that cluster when the file exists |
-| `dotnet-service.yml` | CI, then docker and deploy on `main`. Forwards optional integration-test inputs and `MAILSLURP_API_KEY` |
-| `node-service.yml` | Same for Node.js |
+| `docker-build-push.yml` | Main only. Buildx with registry cache. Always pushes `:github.run_number`. Pushes `:latest` only when `push_latest` is true (the default) |
+| `docker-promote-latest.yml` | Main only. Retags an existing run-number image as `:latest` |
+| `deploy-gke.yml` | Main only. hk-dev, optional `Category~Integration` tests from a prebuilt Debug output, then hk-prod unless the commit message contains `bypass-prod`. `bypass-tests` skips the tests. Does not poll a health URL. Applies `k8s-gateway.yaml` for that cluster when the file exists |
+| `dotnet-service.yml` | On `main`: unit tests, image build, and the optional integration-test compile run together. `:latest` is promoted after unit tests. Deploy uses the run-number tag. Forwards integration-test inputs and `MAILSLURP_API_KEY` |
+| `node-service.yml` | CI, then docker and deploy on `main`. The docker job still pushes `:latest` |
