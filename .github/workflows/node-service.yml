@@ -85,10 +85,12 @@ on:
         type: string
         default: mazecare-hk-prod
       runs_on:
-        description: Runner label.
+        description: >
+          Kept so callers that pass runs_on still validate. Called jobs set
+          runs-on to larger-mazecare-ci-4-core-16gb.
         required: false
         type: string
-        default: ubuntu-latest
+        default: larger-mazecare-ci-4-core-16gb
 
 permissions:
   contents: read
@@ -103,7 +105,7 @@ jobs:
       node_version: ${{ inputs.node_version }}
       build_command: ${{ inputs.build_command }}
       working_directory: ${{ inputs.working_directory }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
 
   docker:
     needs: ci
@@ -117,7 +119,7 @@ jobs:
       dockerfile: ${{ inputs.dockerfile }}
       context: ${{ inputs.context }}
       build_args: ${{ inputs.build_args }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
 
   deploy:
     needs: docker
@@ -137,4 +139,4 @@ jobs:
       hk_prod_manifest: ${{ inputs.hk_prod_manifest }}
       hk_prod_extra_manifest: ${{ inputs.hk_prod_extra_manifest }}
       hk_prod_namespace: ${{ inputs.hk_prod_namespace }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb

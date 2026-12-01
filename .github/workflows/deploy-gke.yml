@@ -111,10 +111,12 @@ on:
         type: string
         default: 11.0.x
       runs_on:
-        description: Runner label.
+        description: >
+          Kept so callers that pass runs_on still validate. This job sets
+          runs-on to larger-mazecare-ci-4-core-16gb.
         required: false
         type: string
-        default: ubuntu-latest
+        default: larger-mazecare-ci-4-core-16gb
     secrets:
       MAILSLURP_API_KEY:
         description: >
@@ -129,7 +131,7 @@ permissions:
 
 jobs:
   deploy:
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: larger-mazecare-ci-4-core-16gb
     timeout-minutes: 60
     concurrency:
       group: mazecare-gke-${{ github.repository }}

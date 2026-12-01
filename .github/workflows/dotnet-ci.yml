@@ -35,10 +35,12 @@ on:
         type: string
         default: 11.0.x
       runs_on:
-        description: Runner label.
+        description: >
+          Kept so callers that pass runs_on still validate. This job sets
+          runs-on to larger-mazecare-ci-4-core-16gb.
         required: false
         type: string
-        default: ubuntu-latest
+        default: larger-mazecare-ci-4-core-16gb
       package_build:
         description: >
           Restore into the workspace NuGet folder and, after a successful
@@ -55,7 +57,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: larger-mazecare-ci-4-core-16gb
     timeout-minutes: 30
     outputs:
       debug_build_artifact: ${{ steps.record.outputs.name }}

@@ -237,11 +237,11 @@ In `mazecare/.github`, set Actions → General → Access to allow repositories 
 
 Add `gha-creds-*.json` to each service `.dockerignore` so a credential file cannot be copied into an image.
 
-The cluster API must be reachable from the runner (`ubuntu-latest` by default). On a private repository that label is a GitHub-hosted runner with 2 vCPU, 8 GB RAM, and 14 GB SSD, currently the Ubuntu 24.04 image. The same label on a public repository is 4 vCPU and 16 GB. Mazecare service repositories are private, so they get the 2-vCPU runner.
+Every job sets `runs-on: larger-mazecare-ci-4-core-16gb`. That organization runner is Linux x64, 4 cores, 16 GB RAM, and 150 GB SSD, on the GitHub-owned Ubuntu Latest image (24.04). It is in the Default runner group, allows 50 concurrent jobs, and has no static public IP. The cluster API must be reachable from it. It replaces `ubuntu-latest`, which on a private repository is 2 vCPU, 8 GB RAM, and 14 GB SSD. No job stays on `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-22.04`, or `ubuntu-26.04`. The larger runner is the same Ubuntu 24.04 Linux x64 family, so checkout, .NET, Node, Buildx, and kubectl do not need a standard label.
 
-No workflow in the organization references a larger-runner label or `self-hosted`. Recent gateway jobs used `ubuntu-latest` in the `GitHub Actions` runner group. These workflows stay on `ubuntu-latest`. A label that is not configured fails the job. An org owner enables larger runners under Settings → Actions → Runners on GitHub Team or GitHub Enterprise Cloud, picks a size and a label, and then a caller passes that label as `runs_on`. Larger runners are billed per minute. This repository does not change billing. Docker builds are the jobs that would use a larger runner once a label exists. Unit-test jobs stay on `ubuntu-latest` unless the caller passes `runs_on`. When `integration_tests` is true, that unit-test job compiles Debug and uploads the output. Deploy compiles Debug only when the artifact cannot be reused.
+Larger runners are billed per minute. This repository does not change billing. When `integration_tests` is true, the unit-test job compiles Debug and uploads the output. Deploy compiles Debug only when the artifact cannot be reused.
 
-Pass `runs_on` if a service needs a self-hosted runner. A self-hosted runner has to be on Actions runner 2.336.0 or newer, because these workflows reference sibling actions with `$/`.
+Each workflow still accepts `runs_on` so a caller that already passes it keeps validating. The job `runs-on` is the label above, so that input does not select another machine. These workflows reference sibling actions with `$/`, which needs Actions runner 2.336.0 or newer. This GitHub-hosted runner provides that.
 
 ## Variables and secrets
 
