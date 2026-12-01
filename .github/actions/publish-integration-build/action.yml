@@ -178,7 +178,10 @@ runs:
         du -h "${stage}/build.tar.gz"
         # LABEL records the workspace path baked into project.assets.json.
         # The deploy job extracts this archive only when its workspace matches.
-        printf 'FROM scratch\nLABEL mazecare.workspace="%s"\nCOPY build.tar.gz /build.tar.gz\n' "${WORKSPACE_PATH}" > "${stage}/Dockerfile"
+        # CMD is a placeholder and is never run. A scratch image with neither
+        # CMD nor ENTRYPOINT makes docker create fail with "no command specified",
+        # so the deploy job cannot unpack the archive.
+        printf 'FROM scratch\nLABEL mazecare.workspace="%s"\nCOPY build.tar.gz /build.tar.gz\nCMD ["unused"]\n' "${WORKSPACE_PATH}" > "${stage}/Dockerfile"
         docker buildx build \
           --file "${stage}/Dockerfile" \
           --tag "${IMAGE}:${tag}" \

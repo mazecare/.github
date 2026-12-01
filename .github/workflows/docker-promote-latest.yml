@@ -63,6 +63,10 @@ jobs:
             echo "::error::Refusing to promote the latest tag onto itself."
             exit 1
           fi
+          if [[ "${tag}" =~ ^integration-build-[0-9]+$ ]]; then
+            echo "::error::Refusing to promote the integration-build archive onto latest."
+            exit 1
+          fi
           image="asia.gcr.io/mazecare-cicd/${IMAGE_NAME}"
           {
             echo "image=${image}"
