@@ -10,6 +10,8 @@ CI runs for the caller's event, including pull requests. Docker pushes and GKE d
 
 `bypass-prod` in the **HEAD commit message** skips **hk-prod only**, and only after the ref is already `refs/heads/main`. It still deploys hk-dev. It cannot push an image or deploy from any other branch. Jenkins today deploys hk-dev from feature branches. These workflows do not.
 
+`bypass-tests` in that same HEAD commit message skips the optional hk-dev integration tests only. hk-dev still deploys. hk-prod still deploys unless the message also contains `bypass-prod`. Callers that leave `integration_tests` off never consult `bypass-tests`.
+
 Do not call these workflows from `pull_request_target`. That event sets `github.ref` to the base branch, so a pull request would look like `main`.
 
 Inside a called workflow, `github.event_name` is `workflow_call`. The guard uses `github.ref` / `GITHUB_REF`, which stays the caller's ref.
@@ -24,7 +26,7 @@ Inside a called workflow, `github.event_name` is `workflow_call`. The guard uses
 
 `mazecare-eu-prod` is not deployed. Manifests for it can stay in a service repo. A service that needs eu-prod has to add that deploy in its own repository. There is no shared input that turns it on.
 
-Deploy order is hk-dev, then hk-prod. hk-prod does not start if hk-dev fails. For each cluster, apply order is:
+Deploy order is hk-dev, then optional integration tests, then hk-prod. hk-prod does not start if hk-dev fails. hk-prod also does not start when integration tests were required and the health check or the tests fail. For each cluster, apply order is:
 
 1. The service manifest (`infra/mazecare-hk-dev/k8s.yaml` or `infra/mazecare-hk-prod/k8s.yaml`, unless the caller overrides it).
 2. `k8s-gateway.yaml` in that environment folder, when the file exists. hk-dev reads only `infra/mazecare-hk-dev/k8s-gateway.yaml`. hk-prod reads only `infra/mazecare-hk-prod/k8s-gateway.yaml`. A repository without that file skips this step. Callers do not pass the path.
@@ -35,6 +37,73 @@ Deploy order is hk-dev, then hk-prod. hk-prod does not start if hk-dev fails. Fo
 If the caller already passed `k8s-gateway.yaml` as the service manifest or the extra manifest, it is applied once.
 
 Then `kubectl set image` and `kubectl rollout status` (300s). The container name defaults to the deployment name, which matches the current manifests (`auth-deployment`, `agent-deployment`, `gateway-deployment`).
+
+## Optional integration tests after hk-dev
+
+Off unless the caller sets `integration_tests: true` on `dotnet-service.yml` or `deploy-gke.yml`. `node-service.yml` does not forward these inputs. A service that omits them deploys hk-dev and then hk-prod exactly as before, and it does not need `MAILSLURP_API_KEY`.
+
+When `integration_tests` is true and the HEAD commit message does not contain `bypass-tests`, `deploy-gke.yml` does this after hk-dev succeeds and before hk-prod:
+
+1. Require `integration_health_url`, `integration_test_project`, and the workflow secret `MAILSLURP_API_KEY`. The secret is the caller's repository or organization Actions secret. This repository does not store a key. The value is passed only into the prepare step and the test step. It is not printed.
+2. Build that test project with `dotnet build --configuration Debug`. The deploy job checks out a fresh tree, so the Debug build has to happen here. CI may have used `configuration: Release` on another runner. `--no-build` would have nothing to run without this build. The SDK is the caller's `dotnet_version` (`11.0.x` by default).
+3. Poll the health URL up to 15 times, 2 seconds apart. Each request allows 15 seconds. The next step runs when the status is HTTP 200 or 401. Any other result, including a connection error, fails the job. Redirects are not followed. Jenkins continues into the tests when this loop ends without 200 or 401. This workflow fails instead, so hk-prod stays on the previous image.
+4. Run:
+
+   ```bash
+   dotnet test <integration_test_project> \
+     --configuration Debug \
+     --no-build \
+     --filter 'Category~Integration' \
+     --logger 'console;verbosity=detailed' \
+     --logger 'trx;LogFileName=results.trx' \
+     --results-directory "${RUNNER_TEMP}/hk-dev-integration-trx" \
+     -p:VSTestTestCaseFilter=Category~Integration
+   ```
+
+   `MAILSLURP_API_KEY` is set in the environment for that step. The step also writes a TRX file under the runner temp directory and fails if fewer than one test executed. A zero-test result does not deploy hk-prod. The TRX file is not uploaded.
+
+The health URL is an `https` URL whose host is `mazecare.com` or a subdomain of it, with no userinfo, query, or fragment. It is written to the log. Do not put a credential in it. gateway-service uses `https://api-hk-dev.mazecare.com/health`.
+
+A failed health check or a failed test leaves the new image on hk-dev and does not deploy hk-prod. `mazecare-eu-prod` stays out of this stage.
+
+The deploy job timeout is 60 minutes so the test run has room after the rollouts.
+
+### VSTestTestCaseFilter
+
+gateway-service's test project sets `VSTestTestCaseFilter` to `FullyQualifiedName~GatewayService.Tests.Unit` when `GITHUB_ACTIONS` is `true`. That keeps the unfiltered `dotnet test` in `dotnet-ci.yml` on unit tests. The same property is evaluated again by `dotnet test --no-build`, and it would exclude `Category~Integration`.
+
+The integration step sets the MSBuild global property `VSTestTestCaseFilter` to `Category~Integration`. `dotnet test --filter` is forwarded as that same property. A global property replaces the project-file value for this step, so the unit-only filter does not apply. Callers leave the test project as it is.
+
+Set the property to `Category~Integration`. An empty global property would also block the project file, and dropping `--filter` would then run every test. An environment variable named `VSTestTestCaseFilter` does not override the project file. `dotnet-ci.yml` does not set the property, so the unit filter still applies to CI.
+
+### Opt in from a service repository
+
+Create an Actions secret named `MAILSLURP_API_KEY` on the service repository (or an organization secret the workflow can read). Pass it on the calling job. Pin to `@main` after this change is merged, or pin to a commit SHA.
+
+```yaml
+jobs:
+  service:
+    permissions:
+      contents: read
+      id-token: write
+    uses: mazecare/.github/.github/workflows/dotnet-service.yml@main
+    with:
+      solution: GatewayService.sln
+      image_name: gateway
+      deployment_name: gateway-deployment
+      test_project: test/GatewayService.Tests/GatewayService.Tests.csproj
+      hk_dev_extra_manifest: infra/mazecare-hk-dev/k8s-httproute.yaml
+      hk_prod_extra_manifest: infra/mazecare-hk-prod/k8s-httproute.yaml
+      integration_tests: true
+      integration_health_url: https://api-hk-dev.mazecare.com/health
+      integration_test_project: test/GatewayService.Tests/GatewayService.Tests.csproj
+    secrets:
+      MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
+```
+
+`test_project` is still the CI project. `integration_test_project` is the project built and run after hk-dev. For gateway-service they are the same csproj. A caller of `deploy-gke.yml` passes the same three inputs, `dotnet_version` when it is not `11.0.x`, and the same secret.
+
+`bypass-tests` in the HEAD commit message skips steps 1–4 and still deploys hk-prod, unless the message also contains `bypass-prod`.
 
 ## Call from a service repository
 
@@ -70,7 +139,7 @@ jobs:
 
 `image_name` is the Jenkins `DOCKER_NAME` (`auth`, `accounting`), not the GitHub repository name.
 
-Pull requests run restore, build, and tests. Pushing `main` also builds the image and deploys hk-dev, then hk-prod.
+Pull requests run restore, build, and tests. Pushing `main` also builds the image and deploys hk-dev, then hk-prod. Integration tests run between those deploys only when `integration_tests` is true.
 
 ### .NET CI only
 
@@ -118,6 +187,8 @@ Use `build_command: npm run build` only when that script exists. agent-service d
 gateway-service calls `dotnet-service.yml@main` and passes `k8s-httproute.yaml` as the extra manifest. Leave that input as the HTTPRoute. The Gateway file stays at `infra/mazecare-hk-dev/k8s-gateway.yaml` and `infra/mazecare-hk-prod/k8s-gateway.yaml`, and the shared deploy applies it when the file is present.
 
 Jenkins applies `k8s.yaml`, then `k8s-gateway.yaml`, then `k8s-httproute.yaml` on hk-dev and hk-prod. This workflow uses that order. There is still no shared eu-prod deploy. `infra/mazecare-eu-prod/` can stay in the service repository.
+
+Jenkins then waits for `https://api-hk-dev.mazecare.com/health` and runs `Category~Integration` before hk-prod, unless the commit message contains `bypass-tests`. Opt in with the inputs in [Optional integration tests after hk-dev](#optional-integration-tests-after-hk-dev). Until gateway-service sets `integration_tests: true` and passes `MAILSLURP_API_KEY`, its GitHub deploy does not run that stage.
 
 ### Calling docker or deploy directly
 
@@ -170,7 +241,9 @@ Set these as **organization** variables (Settings → Secrets and variables → 
 
 `docker-build-push.yml` and `deploy-gke.yml` read these organization variables and pass them into `.github/actions/resolve-gcp-identity`. A composite action cannot use the `vars` context in `action.yml`. The runner rejects the file while loading it, before any step runs, and the deploy job never starts. Do not put `vars` expressions back into that action.
 
-**Secrets:** none. Do not copy the Jenkins JSON key (`mazecare-tech-service-account` / `mazecare-ci-cd`) into a GitHub secret. Authentication is `google-github-actions/auth@v2` with Workload Identity Federation.
+**Secrets:** Do not copy the Jenkins JSON key (`mazecare-tech-service-account` / `mazecare-ci-cd`) into a GitHub secret. Authentication is `google-github-actions/auth@v2` with Workload Identity Federation.
+
+`MAILSLURP_API_KEY` is the only Actions secret these workflows accept. Callers pass it when `integration_tests` is true. `deploy-gke.yml` and `dotnet-service.yml` declare it as optional. `node-service.yml` does not declare it. The workflow does not print the value and does not contain a key.
 
 Workload Identity is not set up yet. An org admin needs to, in project `mazecare-cicd`:
 
@@ -188,6 +261,6 @@ Workload Identity is not set up yet. An org admin needs to, in project `mazecare
 | `dotnet-ci.yml` | Restore, build, and `dotnet test` when `test_project` is set |
 | `node-ci.yml` | `npm ci`, then `npx tsc` or `build_command` |
 | `docker-build-push.yml` | Main only. Push `:github.run_number` and `:latest` |
-| `deploy-gke.yml` | Main only. hk-dev, then hk-prod unless the commit message contains `bypass-prod`. Applies `k8s-gateway.yaml` for that cluster when the file exists |
-| `dotnet-service.yml` | CI, then docker and deploy on `main` |
+| `deploy-gke.yml` | Main only. hk-dev, optional `Category~Integration` tests, then hk-prod unless the commit message contains `bypass-prod`. `bypass-tests` skips the tests. Applies `k8s-gateway.yaml` for that cluster when the file exists |
+| `dotnet-service.yml` | CI, then docker and deploy on `main`. Forwards optional integration-test inputs and `MAILSLURP_API_KEY` |
 | `node-service.yml` | Same for Node.js |

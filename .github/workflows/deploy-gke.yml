@@ -1,6 +1,9 @@
 # Deploy the calling service to mazecare-hk-dev, then mazecare-hk-prod.
 # Fails closed unless the calling workflow ref is refs/heads/main.
 # bypass-prod may skip hk-prod only after that check. It never deploys a branch.
+# integration_tests is off unless the caller sets it. When it is on, this job
+# waits for the hk-dev health URL and runs Category~Integration after hk-dev
+# and before hk-prod. bypass-tests skips that stage only.
 # eu-prod is intentionally absent.
 # When the calling repository contains infra/mazecare-hk-dev/k8s-gateway.yaml
 # or infra/mazecare-hk-prod/k8s-gateway.yaml, that file is applied for the
@@ -61,11 +64,46 @@ on:
         required: false
         type: string
         default: mazecare-hk-prod
+      integration_tests:
+        description: >
+          After hk-dev succeeds, wait for integration_health_url and run
+          Category~Integration before hk-prod. Off by default.
+        required: false
+        type: boolean
+        default: false
+      integration_health_url:
+        description: >
+          HTTPS health URL on mazecare.com. Required when integration tests
+          run. Ignored when integration_tests is false or the commit message
+          contains bypass-tests.
+        required: false
+        type: string
+        default: ""
+      integration_test_project:
+        description: >
+          Test project for Category~Integration. Required when integration
+          tests run. Ignored when integration_tests is false or the commit
+          message contains bypass-tests.
+        required: false
+        type: string
+        default: ""
+      dotnet_version:
+        description: SDK version used to build and run integration tests.
+        required: false
+        type: string
+        default: 11.0.x
       runs_on:
         description: Runner label.
         required: false
         type: string
         default: ubuntu-latest
+    secrets:
+      MAILSLURP_API_KEY:
+        description: >
+          MailSlurp API key. Required only when integration tests run. The
+          value is not printed. Callers pass their own secret; this workflow
+          does not contain a key.
+        required: false
 
 permissions:
   contents: read
@@ -74,7 +112,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency:
       group: mazecare-gke-${{ github.repository }}
       cancel-in-progress: false
@@ -93,6 +131,7 @@ jobs:
         env:
           IMAGE_NAME: ${{ inputs.image_name }}
           IMAGE_TAG: ${{ inputs.image_tag }}
+          INTEGRATION_TESTS: ${{ inputs.integration_tests }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
@@ -116,8 +155,20 @@ jobs:
             skip=true
             echo "Commit message contains bypass-prod. hk-dev will deploy and hk-prod will be skipped."
           fi
+          run_integration_tests=false
+          if [ "${INTEGRATION_TESTS}" = "true" ]; then
+            if git log -1 --pretty=%B | grep -F -q -- "bypass-tests"; then
+              echo "Commit message contains bypass-tests. Integration tests will be skipped."
+            else
+              run_integration_tests=true
+              echo "Integration tests will run after hk-dev and before hk-prod."
+            fi
+          else
+            echo "Integration tests are off."
+          fi
           {
             echo "skip=${skip}"
+            echo "run_integration_tests=${run_integration_tests}"
             echo "image=asia.gcr.io/mazecare-cicd/${IMAGE_NAME}:${tag}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -176,8 +227,173 @@ jobs:
           container_name: ${{ inputs.container_name }}
           image: ${{ steps.plan.outputs.image }}
 
+      - name: Prepare hk-dev integration tests
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        shell: bash
+        env:
+          DOTNET_VERSION: ${{ inputs.dotnet_version }}
+          TEST_PROJECT: ${{ inputs.integration_test_project }}
+          HEALTH_URL: ${{ inputs.integration_health_url }}
+          MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          case "${DOTNET_VERSION}" in
+            11.0.x|11.0.*) ;;
+            *)
+              echo "::error::dotnet_version must be 11.0.x."
+              exit 1
+              ;;
+          esac
+
+          case "${TEST_PROJECT}" in
+            ""|/*|*..*)
+              echo "::error::integration_test_project must be a relative path inside the repository."
+              exit 1
+              ;;
+          esac
+          if [[ "${TEST_PROJECT}" =~ [[:space:]] ]]; then
+            echo "::error::integration_test_project must not contain whitespace."
+            exit 1
+          fi
+          if [ ! -f "${TEST_PROJECT}" ]; then
+            echo "::error::integration_test_project not found: ${TEST_PROJECT}"
+            exit 1
+          fi
+
+          if [ "${#HEALTH_URL}" -gt 300 ]; then
+            echo "::error::integration_health_url is too long."
+            exit 1
+          fi
+          url_lower="$(printf '%s' "${HEALTH_URL}" | tr '[:upper:]' '[:lower:]')"
+          health_url_re='^https://([a-z0-9-]+\.)*mazecare\.com(:[0-9]{1,5})?(/[a-z0-9._~/-]*)?$'
+          if [[ ! "${url_lower}" =~ ${health_url_re} ]]; then
+            echo "::error::integration_health_url must be an https URL on mazecare.com, with no userinfo, query, or fragment."
+            exit 1
+          fi
+
+          if [ -z "${MAILSLURP_API_KEY}" ]; then
+            echo "::error::MAILSLURP_API_KEY is empty. Pass the caller secret MAILSLURP_API_KEY when integration_tests is true."
+            exit 1
+          fi
+
+          echo "Integration test project: ${TEST_PROJECT}"
+          echo "Health URL: ${HEALTH_URL}"
+          echo "MAILSLURP_API_KEY is present."
+
+      - name: Set up .NET for integration tests
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: Build integration tests
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        shell: bash
+        env:
+          TEST_PROJECT: ${{ inputs.integration_test_project }}
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: |
+          set -euo pipefail
+          dotnet restore "${TEST_PROJECT}"
+          dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
+
+      - name: Wait for hk-dev health
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        shell: bash
+        env:
+          HEALTH_URL: ${{ inputs.integration_health_url }}
+        run: |
+          set -euo pipefail
+
+          if [ "${#HEALTH_URL}" -gt 300 ]; then
+            echo "::error::integration_health_url is too long."
+            exit 1
+          fi
+          url_lower="$(printf '%s' "${HEALTH_URL}" | tr '[:upper:]' '[:lower:]')"
+          health_url_re='^https://([a-z0-9-]+\.)*mazecare\.com(:[0-9]{1,5})?(/[a-z0-9._~/-]*)?$'
+          if [[ ! "${url_lower}" =~ ${health_url_re} ]]; then
+            echo "::error::integration_health_url must be an https URL on mazecare.com, with no userinfo, query, or fragment."
+            exit 1
+          fi
+
+          echo "Waiting for ${HEALTH_URL} to return HTTP 200 or 401 (15 attempts, 2s apart)."
+          for attempt in {1..15}; do
+            status="000"
+            if captured="$(curl --proto '=https' --proto-redir '=https' -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 15 --retry 0 "${HEALTH_URL}")"; then
+              status="${captured}"
+            fi
+            if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
+              status="000"
+            fi
+            case "${status}" in
+              200|401)
+                echo "Service is reachable (HTTP ${status}) on attempt ${attempt}."
+                exit 0
+                ;;
+            esac
+            echo "Service not ready (HTTP ${status}). Attempt ${attempt}/15."
+            if [ "${attempt}" -lt 15 ]; then
+              sleep 2
+            fi
+          done
+
+          echo "::error::Health check did not return HTTP 200 or 401 after 15 attempts. hk-prod will not deploy."
+          exit 1
+
+      # gateway-service sets VSTestTestCaseFilter to
+      # FullyQualifiedName~GatewayService.Tests.Unit when GITHUB_ACTIONS=true.
+      # dotnet test --no-build evaluates that property again. --filter is
+      # forwarded as the MSBuild global property VSTestTestCaseFilter, and -p:
+      # sets the same property to Category~Integration. A global property
+      # replaces the project value for this step. An empty value is not used:
+      # it would also block the project file, and every test would run if
+      # --filter were dropped. An environment variable would not win, because
+      # the project file overrides environment properties. dotnet-ci.yml does
+      # not set this property, so the unit filter still applies there.
+      - name: Run hk-dev integration tests
+        if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
+        shell: bash
+        env:
+          TEST_PROJECT: ${{ inputs.integration_test_project }}
+          MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
+          DOTNET_NOLOGO: "1"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+        run: |
+          set -euo pipefail
+          results_dir="${RUNNER_TEMP}/hk-dev-integration-trx"
+          mkdir -p "${results_dir}"
+          dotnet test "${TEST_PROJECT}" \
+            --configuration Debug \
+            --no-build \
+            --filter 'Category~Integration' \
+            --logger 'console;verbosity=detailed' \
+            --logger 'trx;LogFileName=results.trx' \
+            --results-directory "${results_dir}" \
+            -p:VSTestTestCaseFilter='Category~Integration'
+
+          trx="${results_dir}/results.trx"
+          if [ ! -f "${trx}" ]; then
+            echo "::error::Integration test results file was not written."
+            exit 1
+          fi
+          counters="$(grep -o '<Counters[^>]*>' "${trx}" || true)"
+          counters="${counters%%$'\n'*}"
+          if [ -z "${counters}" ]; then
+            echo "::error::Integration test results did not include a Counters element."
+            exit 1
+          fi
+          total="$(printf '%s\n' "${counters}" | sed -n 's/.* total="\([0-9][0-9]*\)".*/\1/p')"
+          executed="$(printf '%s\n' "${counters}" | sed -n 's/.* executed="\([0-9][0-9]*\)".*/\1/p')"
+          if [ -z "${total}" ] || [ -z "${executed}" ] || [ "${total}" -lt 1 ] || [ "${executed}" -lt 1 ]; then
+            echo "::error::No integration tests executed (total=${total:-0}, executed=${executed:-0}). hk-prod will not deploy."
+            exit 1
+          fi
+          echo "Executed ${executed} of ${total} integration tests."
+
       - name: Deploy hk-prod
-        if: ${{ steps.plan.outputs.skip == 'false' }}
+        if: ${{ success() && steps.plan.outputs.skip == 'false' }}
         uses: "$/.github/actions/deploy-cluster"
         with:
           cluster_name: mazecare-hk-prod
