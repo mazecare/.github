@@ -26,7 +26,7 @@ Inside a called workflow, `github.event_name` is `workflow_call`. The guard uses
 
 `mazecare-eu-prod` is not deployed. Manifests for it can stay in a service repo. A service that needs eu-prod has to add that deploy in its own repository. There is no shared input that turns it on.
 
-Deploy order is hk-dev, then optional integration tests, then hk-prod. hk-prod does not start if hk-dev fails. hk-prod also does not start when integration tests were required and the health check or the tests fail. For each cluster, apply order is:
+Deploy order is hk-dev, then optional integration tests, then hk-prod. hk-prod does not start if hk-dev fails. When integration tests are required, hk-prod does not start if those tests fail or if no integration test executed. A health URL that never returns HTTP 200 or 401 logs a warning and the tests still run, so that wait alone does not skip hk-prod. For each cluster, apply order is:
 
 1. The service manifest (`infra/mazecare-hk-dev/k8s.yaml` or `infra/mazecare-hk-prod/k8s.yaml`, unless the caller overrides it).
 2. `k8s-gateway.yaml` in that environment folder, when the file exists. hk-dev reads only `infra/mazecare-hk-dev/k8s-gateway.yaml`. hk-prod reads only `infra/mazecare-hk-prod/k8s-gateway.yaml`. A repository without that file skips this step. Callers do not pass the path.
@@ -46,7 +46,7 @@ When `integration_tests` is true and the HEAD commit message does not contain `b
 
 1. Require `integration_health_url`, `integration_test_project`, and the workflow secret `MAILSLURP_API_KEY`. The secret is the caller's repository or organization Actions secret. This repository does not store a key. The value is passed only into the prepare step and the test step. It is not printed.
 2. Build that test project with `dotnet build --configuration Debug`. The deploy job checks out a fresh tree, so the Debug build has to happen here. CI may have used `configuration: Release` on another runner. `--no-build` would have nothing to run without this build. The SDK is the caller's `dotnet_version` (`11.0.x` by default).
-3. Poll the health URL up to 15 times, 2 seconds apart. Each request allows 15 seconds. The next step runs when the status is HTTP 200 or 401. Any other result, including a connection error, fails the job. Redirects are not followed. Jenkins continues into the tests when this loop ends without 200 or 401. This workflow fails instead, so hk-prod stays on the previous image.
+3. Poll the health URL up to 15 times, 2 seconds apart. Each request allows 15 seconds. HTTP 200 or 401 ends the wait early. When all 15 attempts return another status, including a connection error recorded as HTTP 000, the step logs a warning and continues to the integration tests. The step stays successful. Redirects are not followed. This matches the gateway-service Jenkins stage `Integration tests of mazecare-hk-dev`, which runs `dotnet test` after the same loop whether or not it saw HTTP 200 or 401.
 4. Run:
 
    ```bash
@@ -64,7 +64,7 @@ When `integration_tests` is true and the HEAD commit message does not contain `b
 
 The health URL is an `https` URL whose host is `mazecare.com` or a subdomain of it, with no userinfo, query, or fragment. It is written to the log. Do not put a credential in it. gateway-service uses `https://api-hk-dev.mazecare.com/health`.
 
-A failed health check or a failed test leaves the new image on hk-dev and does not deploy hk-prod. `mazecare-eu-prod` stays out of this stage.
+A failed integration test, or a run that executed no integration test, leaves the new image on hk-dev and skips hk-prod. The health wait logs a warning and still reaches those tests, and hk-prod still runs when the tests pass. `mazecare-eu-prod` stays out of this stage.
 
 The deploy job timeout is 60 minutes so the test run has room after the rollouts.
 
@@ -188,7 +188,7 @@ gateway-service calls `dotnet-service.yml@main` and passes `k8s-httproute.yaml` 
 
 Jenkins applies `k8s.yaml`, then `k8s-gateway.yaml`, then `k8s-httproute.yaml` on hk-dev and hk-prod. This workflow uses that order. There is still no shared eu-prod deploy. `infra/mazecare-eu-prod/` can stay in the service repository.
 
-Jenkins then waits for `https://api-hk-dev.mazecare.com/health` and runs `Category~Integration` before hk-prod, unless the commit message contains `bypass-tests`. Opt in with the inputs in [Optional integration tests after hk-dev](#optional-integration-tests-after-hk-dev). Until gateway-service sets `integration_tests: true` and passes `MAILSLURP_API_KEY`, its GitHub deploy does not run that stage.
+Jenkins then waits for `https://api-hk-dev.mazecare.com/health` (15 attempts, 2 seconds apart) and runs `Category~Integration` before hk-prod, unless the commit message contains `bypass-tests`. The wait continues into the tests when the URL never returns HTTP 200 or 401. Opt in with the inputs in [Optional integration tests after hk-dev](#optional-integration-tests-after-hk-dev). Until gateway-service sets `integration_tests: true` and passes `MAILSLURP_API_KEY`, its GitHub deploy does not run that stage.
 
 ### Calling docker or deploy directly
 
