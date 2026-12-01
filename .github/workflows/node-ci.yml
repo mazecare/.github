@@ -22,17 +22,19 @@ on:
         type: string
         default: "."
       runs_on:
-        description: Runner label.
+        description: >
+          Kept so callers that pass runs_on still validate. This job sets
+          runs-on to larger-mazecare-ci-4-core-16gb.
         required: false
         type: string
-        default: ubuntu-latest
+        default: larger-mazecare-ci-4-core-16gb
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: larger-mazecare-ci-4-core-16gb
     timeout-minutes: 20
     steps:
       - name: Checkout calling repository

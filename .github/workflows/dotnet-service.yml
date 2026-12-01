@@ -126,10 +126,12 @@ on:
         type: string
         default: ""
       runs_on:
-        description: Runner label.
+        description: >
+          Kept so callers that pass runs_on still validate. Called jobs set
+          runs-on to larger-mazecare-ci-4-core-16gb.
         required: false
         type: string
-        default: ubuntu-latest
+        default: larger-mazecare-ci-4-core-16gb
     secrets:
       MAILSLURP_API_KEY:
         description: >
@@ -158,7 +160,7 @@ jobs:
       configuration: ${{ inputs.integration_tests && 'Debug' || inputs.configuration }}
       package_build: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' }}
       dotnet_version: ${{ inputs.dotnet_version }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
 
   docker:
     if: ${{ github.ref == 'refs/heads/main' && !cancelled() }}
@@ -172,7 +174,7 @@ jobs:
       context: ${{ inputs.context }}
       build_args: ${{ inputs.build_args }}
       push_latest: false
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
 
   promote:
     needs: [ci, docker]
@@ -184,7 +186,7 @@ jobs:
     with:
       image_name: ${{ inputs.image_name }}
       tag: ${{ needs.docker.outputs.tag }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
 
   # Starts as soon as unit tests and the run-number image have succeeded.
   # A failed unit-test job skips this job. There is no integration-test-build
@@ -213,6 +215,6 @@ jobs:
       integration_test_project: ${{ inputs.integration_test_project }}
       integration_build_artifact: ${{ needs.ci.outputs.debug_build_artifact }}
       dotnet_version: ${{ inputs.dotnet_version }}
-      runs_on: ${{ inputs.runs_on }}
+      runs_on: larger-mazecare-ci-4-core-16gb
     secrets:
       MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
