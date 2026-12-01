@@ -1,11 +1,12 @@
 # CI on every caller run. On main, the image build runs in parallel with CI and
 # pushes only :github.run_number. :latest is promoted after both succeed.
 # Deploy runs only on main, after unit tests pass and that run_number image exists.
-# integration_tests is off unless the caller sets it. When it is on, the Debug
-# test project is compiled in parallel with CI and the image build. Deploy
-# downloads that output and runs the tests after hk-dev and before hk-prod.
-# There is no health-URL poll. Callers that leave integration_tests false do
-# not start the integration build job.
+# integration_tests is off unless the caller sets it. When it is on, the unit-test
+# job compiles Debug and, on main, uploads that output as an Actions artifact.
+# Deploy uses the artifact for dotnet test --configuration Debug --no-build after
+# hk-dev and before hk-prod. It does not wait for a separate build job.
+# There is no health-URL poll. Callers that leave integration_tests false keep
+# their unit-test configuration and do not upload that artifact.
 # This file must stay workflow_call only. It does not deploy when this repository runs.
 
 name: .NET service
@@ -23,7 +24,10 @@ on:
         type: string
         default: ""
       configuration:
-        description: Build configuration.
+        description: >
+          Build configuration for unit tests. Release unless the caller sets
+          this. Ignored when integration_tests is true, which builds Debug so
+          deploy can run dotnet test --configuration Debug --no-build.
         required: false
         type: string
         default: Release
@@ -98,9 +102,9 @@ on:
       integration_tests:
         description: >
           After hk-dev succeeds, run Category~Integration before hk-prod.
-          The Debug test project is compiled in parallel with CI and the
-          image build. Off by default. Callers that leave this false do not
-          start that build.
+          The unit-test job compiles Debug and uploads that output for deploy.
+          Off by default. Callers that leave this false keep their unit-test
+          configuration and do not upload that artifact.
         required: false
         type: boolean
         default: false
@@ -139,6 +143,11 @@ permissions:
   id-token: write
 
 jobs:
+  # integration_tests forces Debug so the same build can be reused.
+  # package_build uploads that output only on main. The artifact is stored
+  # on this caller run. Do not add actions: write. Callers do not grant it,
+  # and a called workflow cannot raise GITHUB_TOKEN permissions. Same-run
+  # upload uses the runner artifact token.
   ci:
     permissions:
       contents: read
@@ -146,7 +155,8 @@ jobs:
     with:
       solution: ${{ inputs.solution }}
       test_project: ${{ inputs.test_project }}
-      configuration: ${{ inputs.configuration }}
+      configuration: ${{ inputs.integration_tests && 'Debug' || inputs.configuration }}
+      package_build: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' }}
       dotnet_version: ${{ inputs.dotnet_version }}
       runs_on: ${{ inputs.runs_on }}
 
@@ -164,63 +174,6 @@ jobs:
       push_latest: false
       runs_on: ${{ inputs.runs_on }}
 
-  # Starts with ci and docker. Does not push :latest. A bypass-tests commit
-  # still succeeds this job and leaves the tag output empty.
-  integration-test-build:
-    name: Build integration tests
-    if: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' && !cancelled() }}
-    runs-on: ${{ inputs.runs_on }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      tag: ${{ steps.publish.outputs.tag }}
-    steps:
-      - name: Checkout calling repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
-      - name: Decide whether to build
-        id: prep
-        shell: bash
-        env:
-          TEST_PROJECT: ${{ inputs.integration_test_project }}
-        run: |
-          set -euo pipefail
-          if git log -1 --pretty=%B | grep -F -q -- "bypass-tests"; then
-            echo "Commit message contains bypass-tests. Integration test build will be skipped."
-            echo "build=false" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-          case "${TEST_PROJECT}" in
-            ""|/*|*..*)
-              echo "::error::integration_test_project must be a relative path inside the repository."
-              exit 1
-              ;;
-          esac
-          if [[ "${TEST_PROJECT}" =~ [[:space:]] ]]; then
-            echo "::error::integration_test_project must not contain whitespace."
-            exit 1
-          fi
-          if [ ! -f "${TEST_PROJECT}" ]; then
-            echo "::error::integration_test_project not found: ${TEST_PROJECT}"
-            exit 1
-          fi
-          echo "build=true" >> "${GITHUB_OUTPUT}"
-
-      - name: Publish integration test build
-        id: publish
-        if: ${{ steps.prep.outputs.build == 'true' }}
-        uses: "$/.github/actions/publish-integration-build"
-        with:
-          test_project: ${{ inputs.integration_test_project }}
-          dotnet_version: ${{ inputs.dotnet_version }}
-          image_name: ${{ inputs.image_name }}
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
   promote:
     needs: [ci, docker]
     if: ${{ success() && github.ref == 'refs/heads/main' }}
@@ -233,14 +186,13 @@ jobs:
       tag: ${{ needs.docker.outputs.tag }}
       runs_on: ${{ inputs.runs_on }}
 
+  # Starts as soon as unit tests and the run-number image have succeeded.
+  # A failed unit-test job skips this job. There is no integration-test-build
+  # job to wait for. The artifact name is empty when unit tests did not upload
+  # one, and deploy then compiles Debug itself if tests will run.
   deploy:
-    needs: [ci, docker, integration-test-build]
-    if: >-
-      always() &&
-      needs.ci.result == 'success' &&
-      needs.docker.result == 'success' &&
-      (needs.integration-test-build.result == 'success' || needs.integration-test-build.result == 'skipped') &&
-      github.ref == 'refs/heads/main'
+    needs: [ci, docker]
+    if: ${{ success() && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       id-token: write
@@ -259,8 +211,7 @@ jobs:
       integration_tests: ${{ inputs.integration_tests }}
       integration_health_url: ${{ inputs.integration_health_url }}
       integration_test_project: ${{ inputs.integration_test_project }}
-      integration_build_handled: ${{ needs.integration-test-build.result == 'success' && 'true' || 'false' }}
-      integration_build_tag: ${{ needs.integration-test-build.outputs.tag }}
+      integration_build_artifact: ${{ needs.ci.outputs.debug_build_artifact }}
       dotnet_version: ${{ inputs.dotnet_version }}
       runs_on: ${{ inputs.runs_on }}
     secrets:
