@@ -105,6 +105,10 @@ runs:
           echo "::error::Refusing image outside asia.gcr.io/mazecare-cicd."
           exit 1
         fi
+        if [[ "${IMAGE##*:}" =~ ^integration-build-[0-9]+$ ]]; then
+          echo "::error::Refusing to deploy the integration-build archive as the service image."
+          exit 1
+        fi
 
         if [ -n "${NAMESPACE}" ] && [[ ! "${NAMESPACE}" =~ $k8s_name ]]; then
           echo "::error::namespace '${NAMESPACE}' is not a Kubernetes name."
@@ -189,6 +193,11 @@ runs:
             exit 1
             ;;
         esac
+
+        if [[ "${IMAGE##*:}" =~ ^integration-build-[0-9]+$ ]]; then
+          echo "::error::Refusing to deploy the integration-build archive as the service image."
+          exit 1
+        fi
 
         if [ -n "${GATEWAY_MANIFEST}" ]; then
           case "${CLUSTER_NAME}:${GATEWAY_MANIFEST}" in
