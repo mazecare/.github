@@ -142,6 +142,7 @@ jobs:
       # project xunit.runner.json can still choose it. This is not applied to
       # gateway integration tests; those share live hk-dev state.
       - name: Test
+        id: test
         if: ${{ inputs.test_project != '' }}
         shell: bash
         env:
@@ -151,6 +152,9 @@ jobs:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
           set -euo pipefail
+          results_dir="${RUNNER_TEMP}/dotnet-ci-trx"
+          rm -rf "${results_dir}"
+          mkdir -p "${results_dir}"
           settings="${RUNNER_TEMP}/xunit-parallel.runsettings"
           cat > "${settings}" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
@@ -165,7 +169,31 @@ jobs:
             </xUnit>
           </RunSettings>
           EOF
-          dotnet test "${TEST_PROJECT}" --configuration "${CONFIGURATION}" --settings "${settings}"
+          dotnet test "${TEST_PROJECT}" \
+            --configuration "${CONFIGURATION}" \
+            --settings "${settings}" \
+            --logger 'trx;LogFileName=results.trx' \
+            --results-directory "${results_dir}"
+
+      - name: Summarize unit tests
+        if: ${{ (success() || failure()) && steps.test.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: "$/.github/actions/summarize-trx"
+        with:
+          trx_path: ${{ runner.temp }}/dotnet-ci-trx/results.trx
+          output_dir: ${{ runner.temp }}/dotnet-ci-trx
+          title: Unit Tests
+          top_summary: "25"
+
+      - name: Upload unit test results
+        if: ${{ (success() || failure()) && steps.test.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dotnet-ci-trx/
+          retention-days: 14
+          if-no-files-found: warn
 
       # The archive is the bin, obj, and NuGet output of this job, not a
       # container image. The name includes the caller run id and attempt so a

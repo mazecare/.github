@@ -69,7 +69,7 @@ When that flag is true, the ref is `refs/heads/main`, and the HEAD commit messag
      -p:VSTestTestCaseFilter=Category~Integration
    ```
 
-   `MAILSLURP_API_KEY` is set in the environment for that step. The step also writes a TRX file under the runner temp directory and fails if fewer than one test executed. A zero-test result does not deploy hk-prod. The TRX file is not uploaded.
+   `MAILSLURP_API_KEY` is set in the environment for that step. The step writes a TRX file under the runner temp directory and fails if fewer than one test executed. A zero-test result does not deploy hk-prod. A follow-up `summarize-trx` step always runs (pass or fail) to print failed tests and individual test timings (slowest first) at the end of the job log, write a rich Markdown Job Summary (`$GITHUB_STEP_SUMMARY`), and upload `results.trx`, `test-summary.md`, and `test-results.json` as the `hk-dev-integration-results-<run_id>-<run_attempt>` artifact (14-day retention). Unit tests in `dotnet-ci.yml` emit the same summary and `unit-test-results-<run_id>-<run_attempt>` artifact.
 
 The URL input is an `https` URL whose host is `mazecare.com` or a subdomain of it, with no userinfo, query, or fragment. It is written to the log. Do not put a credential in it. gateway-service still passes `https://api-hk-dev.mazecare.com/health`. The workflow does not call it.
 

@@ -1,0 +1,40 @@
+name: Summarize TRX test results
+description: >
+  Parse a VSTest/xUnit results.trx file to print failed tests and every
+  individual test's duration to the job log, write a GitHub Actions Job
+  Summary ($GITHUB_STEP_SUMMARY), and emit test-summary.md and
+  test-results.json alongside the TRX for artifact upload.
+
+inputs:
+  trx_path:
+    description: Path to the results.trx file.
+    required: true
+  output_dir:
+    description: Directory where test-summary.md and test-results.json are written.
+    required: true
+  title:
+    description: Display heading for the summary.
+    required: false
+    default: Test Results
+  top_summary:
+    description: Number of slowest tests shown expanded in the Job Summary.
+    required: false
+    default: "30"
+
+runs:
+  using: composite
+  steps:
+    - name: Generate TRX summary and JSON report
+      shell: bash
+      env:
+        TRX_PATH: ${{ inputs.trx_path }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+        SUMMARY_TITLE: ${{ inputs.title }}
+        TOP_SUMMARY: ${{ inputs.top_summary }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/summarize_trx.py" \
+          --trx "${TRX_PATH}" \
+          --out-dir "${OUTPUT_DIR}" \
+          --title "${SUMMARY_TITLE}" \
+          --top-summary "${TOP_SUMMARY}"

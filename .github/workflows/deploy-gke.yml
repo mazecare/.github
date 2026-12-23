@@ -431,6 +431,7 @@ jobs:
       # tests share one collection and live hk-dev state; forcing more
       # parallelism belongs in that test project, not in this workflow.
       - name: Run hk-dev integration tests
+        id: integration_tests
         if: ${{ success() && steps.plan.outputs.run_integration_tests == 'true' }}
         shell: bash
         env:
@@ -442,7 +443,9 @@ jobs:
         run: |
           set -euo pipefail
           results_dir="${RUNNER_TEMP}/hk-dev-integration-trx"
+          rm -rf "${results_dir}"
           mkdir -p "${results_dir}"
+          test_exit=0
           dotnet test "${TEST_PROJECT}" \
             --configuration Debug \
             --no-build \
@@ -450,7 +453,7 @@ jobs:
             --logger 'console;verbosity=detailed' \
             --logger 'trx;LogFileName=results.trx' \
             --results-directory "${results_dir}" \
-            -p:VSTestTestCaseFilter='Category~Integration'
+            -p:VSTestTestCaseFilter='Category~Integration' || test_exit=$?
 
           trx="${results_dir}/results.trx"
           if [ ! -f "${trx}" ]; then
@@ -469,7 +472,28 @@ jobs:
             echo "::error::No integration tests executed (total=${total:-0}, executed=${executed:-0}). hk-prod will not deploy."
             exit 1
           fi
-          echo "Executed ${executed} of ${total} integration tests."
+          echo "Executed ${executed} of ${total} integration tests (exit code ${test_exit})."
+          exit "${test_exit}"
+
+      - name: Summarize hk-dev integration tests
+        if: ${{ (success() || failure()) && steps.integration_tests.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: "$/.github/actions/summarize-trx"
+        with:
+          trx_path: ${{ runner.temp }}/hk-dev-integration-trx/results.trx
+          output_dir: ${{ runner.temp }}/hk-dev-integration-trx
+          title: Integration Tests (hk-dev)
+          top_summary: "30"
+
+      - name: Upload hk-dev integration test results
+        if: ${{ (success() || failure()) && steps.integration_tests.outcome != 'skipped' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: hk-dev-integration-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hk-dev-integration-trx/
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Deploy hk-prod
         if: ${{ success() && steps.plan.outputs.skip == 'false' }}
