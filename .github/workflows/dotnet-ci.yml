@@ -193,6 +193,7 @@ jobs:
           EOF
           dotnet test "${TEST_PROJECT}" \
             --configuration "${CONFIGURATION}" \
+            --no-build \
             --settings "${settings}" \
             --logger 'trx;LogFileName=results.trx' \
             --results-directory "${results_dir}"
