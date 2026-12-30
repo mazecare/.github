@@ -48,6 +48,13 @@ on:
       tag:
         description: github.run_number tag pushed by this build.
         value: ${{ jobs.push.outputs.tag }}
+    secrets:
+      MAZECARE_PACKAGES_TOKEN:
+        description: >
+          Optional GitHub token with read:packages passed to Docker BuildKit
+          as secret id=nuget_token so private Mazecare.* packages can be
+          restored without baking credentials into image layers.
+        required: false
 
 permissions:
   contents: read
@@ -157,6 +164,7 @@ jobs:
           CONTEXT: ${{ inputs.context }}
           BUILD_ARGS: ${{ inputs.build_args }}
           PUSH_LATEST: ${{ inputs.push_latest }}
+          NUGET_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN || github.token }}
           BUILDKIT_PROGRESS: plain
         run: |
           set -euo pipefail
@@ -171,6 +179,8 @@ jobs:
               exit 1
               ;;
           esac
+          token_file=""
+          trap 'if [ -n "${token_file}" ]; then rm -f "${token_file}"; fi' EXIT
           args=(
             docker buildx build
             --file "${DOCKERFILE}"
@@ -182,6 +192,12 @@ jobs:
             --sbom=false
             --push
           )
+          if [ -n "${NUGET_TOKEN}" ]; then
+            token_file="${RUNNER_TEMP}/nuget_token"
+            umask 077
+            printf '%s' "${NUGET_TOKEN}" > "${token_file}"
+            args+=(--secret "id=nuget_token,src=${token_file}")
+          fi
           if [ "${PUSH_LATEST}" = "true" ]; then
             args+=(--tag "${IMAGE}:latest")
             echo "Pushing ${IMAGE}:${TAG} and ${IMAGE}:latest"

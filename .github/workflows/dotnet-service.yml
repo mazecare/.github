@@ -139,6 +139,12 @@ on:
           value is not printed. Pass the calling repository secret through.
           This workflow does not contain a key.
         required: false
+      MAZECARE_PACKAGES_TOKEN:
+        description: >
+          Optional GitHub token with read:packages for restoring private
+          Mazecare.* NuGet packages from GitHub Packages. Falls back to
+          GITHUB_TOKEN when omitted. Never printed or baked into images.
+        required: false
 
 permissions:
   contents: read
@@ -161,6 +167,8 @@ jobs:
       package_build: ${{ inputs.integration_tests && github.ref == 'refs/heads/main' }}
       dotnet_version: ${{ inputs.dotnet_version }}
       runs_on: larger-mazecare-ci-4-core-16gb
+    secrets:
+      MAZECARE_PACKAGES_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN }}
 
   docker:
     if: ${{ github.ref == 'refs/heads/main' && !cancelled() }}
@@ -175,6 +183,8 @@ jobs:
       build_args: ${{ inputs.build_args }}
       push_latest: false
       runs_on: larger-mazecare-ci-4-core-16gb
+    secrets:
+      MAZECARE_PACKAGES_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN }}
 
   promote:
     needs: [ci, docker]
@@ -218,3 +228,4 @@ jobs:
       runs_on: larger-mazecare-ci-4-core-16gb
     secrets:
       MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
+      MAZECARE_PACKAGES_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN }}

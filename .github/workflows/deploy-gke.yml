@@ -124,6 +124,11 @@ on:
           value is not printed. Callers pass their own secret; this workflow
           does not contain a key.
         required: false
+      MAZECARE_PACKAGES_TOKEN:
+        description: >
+          Optional GitHub token with read:packages for fallback dotnet restore
+          when private Mazecare.* NuGet packages are configured.
+        required: false
 
 permissions:
   contents: read
@@ -363,6 +368,7 @@ jobs:
           ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
           DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
           NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
+          NUGET_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN || github.token }}
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
@@ -413,7 +419,20 @@ jobs:
           if [ "${restored}" != true ]; then
             clean_build_output
             echo "Compiling ${TEST_PROJECT} in Debug."
-            dotnet restore "${TEST_PROJECT}"
+            if [ -f nuget.config ] && grep -qi 'nuget\.pkg\.github\.com/mazecare' nuget.config && [ -n "${NUGET_TOKEN}" ]; then
+              cfg="${RUNNER_TEMP}/nuget.deploy.config"
+              trap 'rm -f "${cfg}"' EXIT
+              cp nuget.config "${cfg}"
+              chmod 600 "${cfg}"
+              dotnet nuget update source mazecare \
+                --username mazecare \
+                --password "${NUGET_TOKEN}" \
+                --store-password-in-clear-text \
+                --configfile "${cfg}" >/dev/null
+              dotnet restore "${TEST_PROJECT}" --configfile "${cfg}"
+            else
+              dotnet restore "${TEST_PROJECT}"
+            fi
             dotnet build "${TEST_PROJECT}" --configuration Debug --no-restore
           fi
 
@@ -438,6 +457,7 @@ jobs:
           TEST_PROJECT: ${{ inputs.integration_test_project }}
           MAILSLURP_API_KEY: ${{ secrets.MAILSLURP_API_KEY }}
           NUGET_PACKAGES: ${{ github.workspace }}/nuget-packages
+          NUGET_TOKEN: ${{ secrets.MAZECARE_PACKAGES_TOKEN || github.token }}
           DOTNET_NOLOGO: "1"
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
         run: |
